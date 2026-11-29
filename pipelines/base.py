@@ -1,8 +1,4 @@
-"""
-pipelines/base.py — Strategy-pattern contract every engine implements.
-(Agree the final version with Member 2, who owns Board 1. main.py only
-depends on these method names.)
-"""
+"""Interface used by the controller for each native processing engine."""
 
 from abc import ABC, abstractmethod
 
@@ -17,7 +13,7 @@ class BaseETLPipeline(ABC):
 
     @abstractmethod
     def process_batch(self, batch_id, raw_lines):
-        """Parse + transform + aggregate one batch of RAW lines inside the engine.
+        """Parse and stage one batch of RAW lines inside the engine.
         Parsing must happen here (in the engine), not in main.py.
         Must return the number of malformed lines in this batch."""
 

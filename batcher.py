@@ -15,6 +15,8 @@ Example: 1,891,715 lines with B = 100,000
 """
 
 from dataclasses import dataclass, field
+import hashlib
+from pathlib import Path
 from typing import Iterator, List
 
 
@@ -46,15 +48,22 @@ class BatchStats:
         return self.total_records / self.num_batches
 
 
-def _iter_lines(paths):
+def _iter_lines(paths, source_manifest=None):
     """Chain all input files into ONE continuous stream of lines."""
     for path in paths:
+        digest = hashlib.sha256()
+        records = 0
         with open(path, "r", encoding="latin-1", newline="\n") as f:
             for line in f:
+                digest.update(line.encode("latin-1"))
+                records += 1
                 yield line
+        if source_manifest is not None:
+            source_manifest.append({"name": Path(path).name, "sha256": digest.hexdigest(),
+                                    "records": records, "bytes": Path(path).stat().st_size})
 
 
-def iter_batches(paths, batch_size) -> Iterator[Batch]:
+def iter_batches(paths, batch_size, source_manifest=None) -> Iterator[Batch]:
     """
     Stream the file(s) line by line and yield Batch objects.
     paths may be one path or a list (Jul95 + Aug95). Files are chained, so a
@@ -76,7 +85,7 @@ def iter_batches(paths, batch_size) -> Iterator[Batch]:
         paths = [paths]
     batch_id = 1
     buf = []
-    for line in _iter_lines(paths):
+    for line in _iter_lines(paths, source_manifest):
         buf.append(line)
         if len(buf) == batch_size:
             yield Batch(batch_id, buf)

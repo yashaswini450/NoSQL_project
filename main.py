@@ -1,21 +1,7 @@
-"""
-main.py — Unified CLI controller (Member 1).
+"""Run one native ETL engine and store its final Q1-Q3 results in PostgreSQL.
 
-Usage:
-  python main.py --pipeline mongodb   --batch-size 100000 --input NASA_access_log_Jul95
-  python main.py --pipeline mapreduce --batch-size 100000 --input NASA_access_log_Jul95
-
-Flow:
-  1. parse CLI args, pick the engine from the registry (Strategy pattern)
-  2. setup engine + DB connection             <- NOT timed (setup)
-  3. t_start = perf_counter()                 <- right before opening the log file
-  4. for each batch 1..k: engine.process_batch(batch_id, raw_lines)
-  5. engine.finalize() -> Q1, Q2, Q3 results
-  6. loader writes results + batch/run metadata, COMMIT
-  7. t_end = perf_counter()                   <- right after COMMIT returns
-  8. runtime = t_end - t_start, then saved to etl_run_metadata (small UPDATE
-     after the timer; it can't be inside the window it is measuring)
-  reporter.py is run separately afterwards   <- NOT timed (spec)
+Setup is excluded from timing. The timed window starts before raw input is
+read and ends after committing aggregate results and execution metadata.
 """
 
 import argparse
@@ -24,6 +10,10 @@ import sys
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
+
+from db.postgres_loader import DEFAULT_PG_DSN, RelationalResultLoader
+from parser import PARSER_VERSION
 
 from batcher import iter_batches, BatchStats
 
@@ -54,7 +44,7 @@ def build_arg_parser():
                     help="number of raw log lines per batch (same B for all engines)")
     ap.add_argument("--input", required=True, nargs="+",
                     help="raw (decompressed) NASA log file(s)")
-    ap.add_argument("--dsn", default="dbname=nasa_etl user=postgres host=localhost",
+    ap.add_argument("--dsn", default=DEFAULT_PG_DSN,
                     help="PostgreSQL connection string")
     ap.add_argument("--dry-run", action="store_true",
                     help="skip PostgreSQL (testing only; runtime then excludes the load)")
@@ -63,66 +53,66 @@ def build_arg_parser():
 
 def run(args, pipeline=None, loader=None):
     if args.batch_size <= 0:
-        sys.exit("[error] --batch-size must be > 0")
-
+        raise ValueError("--batch-size must be positive")
+    for source in args.input:
+        if not Path(source).is_file():
+            raise FileNotFoundError(source)
     pipeline = pipeline or load_pipeline(args.pipeline)
-    run_id = uuid.uuid4().hex[:12]
-    executed_at = datetime.now()
-
-    if loader is None and not args.dry_run:
-        from db.postgres_loader import PostgresLoader      # Member 4
-        loader = PostgresLoader(args.dsn)
-
-    # ---- setup: outside the timed window ---------------------------------
-    pipeline.setup(run_id)
-
+    run_id = uuid.uuid4().hex
+    executed_at = datetime.now().astimezone().isoformat()
     stats = BatchStats()
-    batch_meta = []          # one row per batch -> etl_batch_metadata
-    malformed_total = 0
-
-    # ===== TIMED WINDOW STARTS: just before the input file is opened =======
-    t_start = time.perf_counter()
-
-    # Files are chained: Jul95 + Aug95 = one run, batch ids 1..k
-    for batch in iter_batches(args.input, args.batch_size):
-        bad = pipeline.process_batch(batch.batch_id, batch.lines)
-        stats.record(batch)
-        malformed_total += bad
-        batch_meta.append({"batch_id": batch.batch_id,
-                           "batch_size": batch.size,
-                           "malformed_count": bad})
-
-    results = pipeline.finalize()
-
-    if loader is not None:
-        loader.write_run(                                   # one transaction
-            run_id=run_id,
-            pipeline_name=args.pipeline,
-            executed_at=executed_at,
-            batch_size=args.batch_size,
-            avg_batch_size=stats.average_batch_size,
-            num_batches=stats.num_batches,
-            total_records=stats.total_records,
-            malformed_record_count=malformed_total,
-            batch_meta=batch_meta,
-            results=results,
-        )
-        loader.commit()
-
-    t_end = time.perf_counter()
-    # ===== TIMED WINDOW ENDS: right after COMMIT ===========================
-
-    runtime = t_end - t_start
-    if loader is not None:
-        loader.save_runtime(run_id, runtime)               # tiny UPDATE, untimed
-        loader.commit()
-    pipeline.teardown()
-
-    print(f"run_id={run_id} pipeline={args.pipeline} batches={stats.num_batches} "
-          f"records={stats.total_records} malformed={malformed_total} "
-          f"avg_batch_size={stats.average_batch_size:.2f} runtime={runtime:.3f}s")
-    print(f"Now run:  python reporter.py --run-id {run_id}")
-    return run_id, runtime, stats, malformed_total, results
+    batches = []
+    sources = []
+    malformed = 0
+    try:
+        if loader is None and not args.dry_run:
+            loader = RelationalResultLoader(pg_dsn=args.dsn)
+        if loader is not None:
+            loader.init_schema()
+        pipeline.setup(run_id)
+        start = time.perf_counter()  # Immediately before reading raw input.
+        for batch in iter_batches(args.input, args.batch_size, source_manifest=sources):
+            batch_start = time.perf_counter()
+            malformed_count = pipeline.process_batch(batch.batch_id, batch.lines)
+            if type(malformed_count) is not int or not 0 <= malformed_count <= batch.size:
+                raise RuntimeError("Engine returned invalid malformed accounting")
+            stats.record(batch)
+            malformed += malformed_count
+            batches.append({"batch_id": batch.batch_id, "batch_size": batch.size,
+                            "malformed_count": malformed_count, "runtime_seconds": time.perf_counter()-batch_start})
+        if not stats.num_batches:
+            raise ValueError("Input contains no records; no benchmark run was saved")
+        results = pipeline.finalize()
+        config = {"parser_version": PARSER_VERSION, "sources": sources,
+                  "result_scope": "FINAL", "result_batch_id": stats.num_batches,
+                  "covers_batches": [1, stats.num_batches],
+                  "engine": getattr(pipeline, "engine_versions", {}),
+                  "malformed_by_batch": getattr(pipeline, "batch_metadata", {})}
+        if loader is not None:
+            loader.write_run(run_id=run_id, pipeline_name=args.pipeline, executed_at=executed_at,
+                batch_size=args.batch_size, num_batches=stats.num_batches,
+                total_records=stats.total_records, malformed_record_count=malformed,
+                batch_meta=batches, results=results, config=config)
+            loader.commit()
+        runtime = time.perf_counter()-start  # Final aggregate SQL commit is included.
+        if loader is not None:
+            loader.save_runtime(run_id, runtime)
+            loader.commit()
+        label = "TEST ONLY (no SQL load)" if args.dry_run else "SUCCESS"
+        print(f"{label} run_id={run_id} pipeline={args.pipeline} batches={stats.num_batches} "
+              f"records={stats.total_records} malformed={malformed} "
+              f"avg_batch_size={stats.average_batch_size:.6f} runtime={runtime:.4f}s", flush=True)
+        return run_id, runtime, stats, malformed, results
+    except BaseException:
+        if loader is not None:
+            loader.conn.rollback()
+        raise
+    finally:
+        try:
+            pipeline.teardown()
+        finally:
+            if loader is not None:
+                loader.close()
 
 
 if __name__ == "__main__":

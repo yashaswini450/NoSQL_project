@@ -14,6 +14,7 @@ Responsibilities:
 """
 
 import argparse
+import json
 import datetime
 import os
 import sqlite3
@@ -29,7 +30,7 @@ except ImportError:
 
 DEFAULT_PG_DSN = os.environ.get(
     "POSTGRES_DSN",
-    "dbname=nosql_project user=postgres password=postgres host=localhost port=5432"
+    "dbname=nosql_project user=postgres host=localhost port=5432"
 )
 DEFAULT_SQLITE_FALLBACK = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -45,7 +46,7 @@ SCHEMA_SQL_PATH = os.path.join(
 class RelationalResultLoader:
     """
     Unified relational loader for PostgreSQL (primary target per spec) with
-    automatic local SQLite compatibility mode for offline prototype testing.
+    explicit SQLite compatibility mode for isolated tests only.
     """
 
     def __init__(self, pg_dsn: Optional[str] = None, sqlite_path: Optional[str] = None, prefer_sqlite: bool = False):
@@ -54,17 +55,14 @@ class RelationalResultLoader:
         self.backend = "postgresql"
         self.conn = None
 
-        if not prefer_sqlite and HAS_PSYCOPG2:
-            try:
-                self.conn = psycopg2.connect(self.pg_dsn)
-                self.backend = "postgresql"
-                return
-            except Exception:
-                # Fall back cleanly to local SQLite file if PostgreSQL daemon is not running
-                pass
+        if not prefer_sqlite:
+            if not HAS_PSYCOPG2:
+                raise RuntimeError("Install psycopg2-binary before connecting to PostgreSQL")
+            self.conn = psycopg2.connect(self.pg_dsn)
+            return
 
         self.backend = "sqlite_compat"
-        os.makedirs(os.path.dirname(self.sqlite_path), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self.sqlite_path)), exist_ok=True)
         self.conn = sqlite3.connect(self.sqlite_path)
         self.conn.row_factory = sqlite3.Row
 
@@ -146,7 +144,53 @@ class RelationalResultLoader:
                 );
                 """
             )
+        if self.backend != "postgresql":
+            columns = {row[1] for row in cur.execute("PRAGMA table_info(etl_run_metadata)")}
+            if "status" not in columns:
+                cur.execute("ALTER TABLE etl_run_metadata ADD COLUMN status TEXT DEFAULT 'LEGACY'")
+            if "config" not in columns:
+                cur.execute("ALTER TABLE etl_run_metadata ADD COLUMN config TEXT DEFAULT '{}'")
         self.conn.commit()
+
+    def write_run(self, *, run_id, pipeline_name, executed_at, batch_size,
+                  num_batches, total_records, malformed_record_count,
+                  batch_meta, results, config):
+        """Store native final outputs and batch accounting in one transaction."""
+        if num_batches < 1 or [batch["batch_id"] for batch in batch_meta] != list(range(1, num_batches+1)):
+            raise ValueError("Batch IDs must be consecutive from 1 through K")
+        for batch in batch_meta:
+            size = batch["batch_size"]
+            if not 0 < size <= batch_size or not 0 <= batch["malformed_count"] <= size:
+                raise ValueError("Invalid batch size or malformed count")
+            if batch["batch_id"] < num_batches and size != batch_size:
+                raise ValueError("Only the final batch may be partial")
+        if config.get("result_scope") != "FINAL" or config.get("result_batch_id") != num_batches:
+            raise ValueError("Final results must cover batches 1 through K and be stored at batch K")
+        if len(batch_meta) != num_batches or total_records != sum(b["batch_size"] for b in batch_meta):
+            raise ValueError("Batch totals do not reconcile")
+        if malformed_record_count != sum(b["malformed_count"] for b in batch_meta):
+            raise ValueError("Malformed totals do not reconcile")
+        self.save_run_metadata(run_id, pipeline_name,
+            ", ".join(item["name"] for item in config["sources"]), batch_size, num_batches,
+            total_records, total_records-malformed_record_count, malformed_record_count, 0, executed_at)
+        ph = "%s" if self.backend == "postgresql" else "?"
+        self.conn.cursor().execute(f"UPDATE etl_run_metadata SET status='FINALIZING', config={ph} WHERE run_id={ph}",
+                                   (json.dumps(config), run_id))
+        for b in batch_meta:
+            self.save_batch_metadata(run_id, pipeline_name, b["batch_id"], b["batch_size"],
+                b["batch_size"]-b["malformed_count"], b["malformed_count"], b["runtime_seconds"], executed_at)
+        columns = {
+            "q1": ("log_date", "status_code", "request_count", "total_bytes"),
+            "q2": ("resource_path", "request_count", "total_bytes", "distinct_host_count"),
+            "q3": ("log_date", "log_hour", "error_request_count", "total_request_count", "error_rate", "distinct_error_hosts")}
+        for query, fields in columns.items():
+            rows = [tuple(row[field] for field in fields) for row in results[query]]
+            getattr(self, "save_"+query+"_results")(run_id, pipeline_name, num_batches, rows, executed_at)
+
+    def save_runtime(self, run_id, runtime):
+        ph = "%s" if self.backend == "postgresql" else "?"
+        self.conn.cursor().execute(f"UPDATE etl_run_metadata SET runtime_seconds={ph}, status='SUCCESS' WHERE run_id={ph}",
+                                   (runtime, run_id))
 
     def save_run_metadata(
         self,
@@ -167,7 +211,7 @@ class RelationalResultLoader:
         """
         if total_batches <= 0:
             raise ValueError("total_batches must be >= 1 (number of non-empty batches)")
-        avg_batch_size = round(total_records_processed / float(total_batches), 2)
+        avg_batch_size = total_records_processed / float(total_batches)
         ts = executed_at or datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         cur = self.conn.cursor()
@@ -290,8 +334,7 @@ class RelationalResultLoader:
                 INSERT INTO q1_daily_traffic_summary (
                     run_id, pipeline_name, batch_id, executed_at,
                     log_date, status_code, request_count, total_bytes
-                ) VALUES %s
-                ON CONFLICT (run_id, batch_id, log_date, status_code) DO NOTHING;
+                ) VALUES %s;
                 """,
                 payload,
             )
@@ -336,8 +379,7 @@ class RelationalResultLoader:
                 INSERT INTO q2_top_requested_resources (
                     run_id, pipeline_name, batch_id, executed_at,
                     resource_path, request_count, total_bytes, distinct_host_count
-                ) VALUES %s
-                ON CONFLICT (run_id, batch_id, resource_path) DO NOTHING;
+                ) VALUES %s;
                 """,
                 payload,
             )
@@ -377,7 +419,7 @@ class RelationalResultLoader:
                 int(r[1]),
                 int(r[2]),
                 int(r[3]),
-                round(float(r[4]), 6),
+                float(r[4]),
                 int(r[5]),
             )
             for r in rows
@@ -394,8 +436,7 @@ class RelationalResultLoader:
                     run_id, pipeline_name, batch_id, executed_at,
                     log_date, log_hour, error_request_count, total_request_count,
                     error_rate, distinct_error_hosts
-                ) VALUES %s
-                ON CONFLICT (run_id, batch_id, log_date, log_hour) DO NOTHING;
+                ) VALUES %s;
                 """,
                 payload,
             )
@@ -422,108 +463,13 @@ class RelationalResultLoader:
             self.conn = None
 
 
-def seed_demo_runs(loader: RelationalResultLoader) -> List[str]:
-    """
-    Seeds realistic Phase-1 prototype runs (MongoDB & MapReduce) over NASA Jul95 log data
-    so Member 4 can demonstrate the schema and `reporter.py` output immediately.
-    """
-    loader.init_schema()
-    now_iso = "2026-11-19T18:30:00+05:30"
-
-    q1_sample = [
-        ("1995-07-01", 200, 58291, 1210482910),
-        ("1995-07-01", 302, 1420, 381204),
-        ("1995-07-01", 304, 4512, 0),
-        ("1995-07-01", 404, 389, 0),
-        ("1995-07-01", 500, 14, 2910),
-        ("1995-07-02", 200, 54108, 1142910442),
-        ("1995-07-02", 304, 4190, 0),
-        ("1995-07-02", 404, 342, 0),
-    ]
-
-    q2_sample = [
-        ("/images/NASA-logosmall.gif", 111366, 87533676, 28419),
-        ("/images/KSC-logosmall.gif", 89638, 108282704, 25104),
-        ("/images/MOSAIC-logosmall.gif", 60467, 22433257, 19842),
-        ("/images/USA-logosmall.gif", 60013, 14043042, 19710),
-        ("/images/WORLD-logosmall.gif", 59488, 38488736, 19580),
-        ("/images/ksclogo-medium.gif", 58801, 344573860, 21409),
-        ("/ksc.html", 40281, 284706108, 22918),
-        ("/shuttle/countdown/", 40278, 188299650, 18912),
-        ("/shuttle/missions/missions.html", 24862, 215876746, 14320),
-        ("/htbin/cdt_main.pl", 22631, 84006272, 11890),
-    ]
-
-    q3_sample = [
-        ("1995-07-01", 0, 28, 3568, round(28 / 3568, 6), 19),
-        ("1995-07-01", 1, 21, 2984, round(21 / 2984, 6), 14),
-        ("1995-07-01", 2, 15, 2240, round(15 / 2240, 6), 11),
-        ("1995-07-01", 3, 9, 1795, round(9 / 1795, 6), 8),
-        ("1995-07-01", 4, 0, 1410, 0.000000, 0),
-        ("1995-07-01", 5, 12, 1580, round(12 / 1580, 6), 10),
-    ]
-
-    runs = [
-        ("run_20261119_mongodb_01", "mongodb", 14.8230, [3.81, 3.74, 3.92, 3.353]),
-        ("run_20261119_mapreduce_01", "mapreduce", 22.4190, [5.82, 5.71, 5.94, 4.949]),
-    ]
-    batch_sizes = [
-        (1, 500000, 499680, 320),
-        (2, 500000, 499650, 350),
-        (3, 500000, 499670, 330),
-        (4, 391715, 391451, 264),  # Final partial batch (< 500,000, still counted as valid batch #4!)
-    ]
-
-    seeded_ids = []
-    for run_id, pipeline, runtime_sec, b_times in runs:
-        loader.save_run_metadata(
-            run_id=run_id,
-            pipeline_name=pipeline,
-            input_dataset="NASA_access_log_Jul95",
-            configured_batch_size=500000,
-            total_batches=4,
-            total_records_processed=1891715,
-            valid_records_count=1890451,
-            malformed_record_count=1264,
-            runtime_seconds=runtime_sec,
-            executed_at=now_iso,
-        )
-        for (b_id, b_sz, b_val, b_mal), b_rt in zip(batch_sizes, b_times):
-            loader.save_batch_metadata(
-                run_id=run_id,
-                pipeline_name=pipeline,
-                batch_id=b_id,
-                batch_size=b_sz,
-                valid_records=b_val,
-                malformed_records=b_mal,
-                batch_runtime_seconds=b_rt,
-                executed_at=now_iso,
-            )
-            # Per-batch sample slice (batch_id = 1..4)
-            loader.save_q1_results(run_id, pipeline, b_id, q1_sample[:4], executed_at=now_iso)
-            loader.save_q2_results(run_id, pipeline, b_id, q2_sample[:5], executed_at=now_iso)
-            loader.save_q3_results(run_id, pipeline, b_id, q3_sample[:3], executed_at=now_iso)
-
-        # Full-run aggregated results (batch_id = 0 represents full-run summary across all batches)
-        loader.save_q1_results(run_id, pipeline, 0, q1_sample, executed_at=now_iso)
-        loader.save_q2_results(run_id, pipeline, 0, q2_sample, executed_at=now_iso)
-        loader.save_q3_results(run_id, pipeline, 0, q3_sample, executed_at=now_iso)
-        seeded_ids.append(run_id)
-
-    loader.commit()
-    return seeded_ids
-
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Initialize relational schema and optionally seed Phase-1 demo runs.")
-    parser.add_argument("--seed-demo", action="store_true", help="Seed sample MongoDB and MapReduce runs for testing reporter.py")
-    parser.add_argument("--pg-dsn", type=str, default=None, help="PostgreSQL connection DSN")
+    parser = argparse.ArgumentParser(description="Initialize the PostgreSQL results schema.")
+    parser.add_argument("--pg-dsn", default=None, help="PostgreSQL connection DSN")
     args = parser.parse_args()
-
     loader = RelationalResultLoader(pg_dsn=args.pg_dsn)
-    loader.init_schema()
-    print(f"[OK] Initialized schema using backend: {loader.backend}")
-    if args.seed_demo:
-        ids = seed_demo_runs(loader)
-        print(f"[OK] Seeded Phase-1 demo runs: {', '.join(ids)}")
-    loader.close()
+    try:
+        loader.init_schema()
+        print(f"Initialized schema using {loader.backend}")
+    finally:
+        loader.close()

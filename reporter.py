@@ -21,6 +21,7 @@ Specification Requirements (Page 2 & Page 3):
 """
 
 import argparse
+import json
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -55,8 +56,9 @@ def list_runs(loader: RelationalResultLoader) -> List[Dict[str, Any]]:
     sql = """
         SELECT run_id, pipeline_name, input_dataset, configured_batch_size,
                total_batches, total_records_processed, valid_records_count,
-               malformed_record_count, avg_batch_size, runtime_seconds, executed_at
+               malformed_record_count, avg_batch_size, runtime_seconds, executed_at, status, config
         FROM etl_run_metadata
+        WHERE status = 'SUCCESS'
         ORDER BY executed_at DESC, run_id DESC;
     """
     return _fetchall_dicts(loader, sql, sql)
@@ -71,7 +73,7 @@ def display_run_report(
 ) -> None:
     runs = list_runs(loader)
     if not runs:
-        print("No ETL runs found in the database. Run `python3 -m db.postgres_loader --seed-demo` or an ETL pipeline first.")
+        print("No ETL runs found in the database. Run an ETL pipeline first.")
         return
 
     selected_run = None
@@ -94,6 +96,14 @@ def display_run_report(
     else:
         selected_run = runs[0]
 
+    config = selected_run.get("config") or {}
+    if isinstance(config, str):
+        config = json.loads(config)
+    final_id = config.get("result_batch_id", 0)
+    if config.get("result_scope") == "FINAL" and batch_id not in (0, final_id):
+        raise ValueError("This run stores final results across all batches; per-batch query results are not stored")
+    result_batch_id = final_id if batch_id == 0 else batch_id
+    is_final = config.get("result_scope") == "FINAL" or batch_id == 0
     target_run_id = selected_run["run_id"]
     p_name = selected_run["pipeline_name"].upper()
 
@@ -116,8 +126,8 @@ def display_run_report(
     )
 
     batch_scope_str = (
-        f"ALL BATCHES (1..{selected_run['total_batches']})"
-        if batch_id == 0
+        f"FINAL across batches 1..{selected_run['total_batches']} (stored batch_id={result_batch_id})"
+        if is_final
         else f"Batch #{batch_id}"
     )
 
@@ -156,7 +166,7 @@ def display_run_report(
     # Determine selected batch size display for query header
     selected_batch_size_display = (
         f"{int(selected_run['total_records_processed']):,} (across {selected_run['total_batches']} batches)"
-        if batch_id == 0
+        if is_final
         else next(
             (f"{int(b['batch_size']):,}" for b in batches if int(b["batch_id"]) == batch_id),
             str(selected_run["configured_batch_size"]),
@@ -183,7 +193,7 @@ def display_run_report(
         ORDER BY log_date ASC, status_code ASC
         LIMIT ?;
         """,
-        (target_run_id, batch_id, limit_rows),
+        (target_run_id, result_batch_id, limit_rows),
     )
     print("\n" + "-" * 106)
     print(
@@ -210,7 +220,7 @@ def display_run_report(
         SELECT resource_path, request_count, total_bytes, distinct_host_count
         FROM q2_top_requested_resources
         WHERE run_id = %s AND batch_id = %s
-        ORDER BY request_count DESC, resource_path ASC
+        ORDER BY request_count DESC, resource_path COLLATE "C" ASC
         LIMIT 20;
         """,
         """
@@ -220,7 +230,7 @@ def display_run_report(
         ORDER BY request_count DESC, resource_path ASC
         LIMIT 20;
         """,
-        (target_run_id, batch_id),
+        (target_run_id, result_batch_id),
     )
     print("\n" + "-" * 106)
     print(
@@ -260,7 +270,7 @@ def display_run_report(
         ORDER BY log_date ASC, log_hour ASC
         LIMIT ?;
         """,
-        (target_run_id, batch_id, limit_rows),
+        (target_run_id, result_batch_id, limit_rows),
     )
     print("\n" + "-" * 106)
     print(
@@ -296,43 +306,16 @@ def display_run_report(
     print("=" * 106)
 
 
-def compare_two_runs(loader: RelationalResultLoader, run_a: str, run_b: str) -> bool:
-    """
-    Compares Q1, Q2, and Q3 results stored in PostgreSQL between two runs
-    (e.g., MongoDB vs. MapReduce) to verify cross-pipeline semantic equivalence.
-    """
-    print("=" * 106)
-    print(f" CROSS-PIPELINE EQUIVALENCE CHECK: '{run_a}' vs. '{run_b}'")
-    print("=" * 106)
-    checks = [
-        ("Query 1 (q1_daily_traffic_summary)", "q1_daily_traffic_summary", "log_date, status_code, request_count, total_bytes"),
-        ("Query 2 (q2_top_requested_resources)", "q2_top_requested_resources", "resource_path, request_count, total_bytes, distinct_host_count"),
-        ("Query 3 (q3_hourly_error_analysis)", "q3_hourly_error_analysis", "log_date, log_hour, error_request_count, total_request_count, ROUND(error_rate, 6), distinct_error_hosts"),
-    ]
-    all_ok = True
-    for label, table, cols in checks:
-        ph = "%s" if loader.backend == "postgresql" else "?"
-        sql_diff = f"""
-            SELECT {cols} FROM {table} WHERE run_id = {ph} AND batch_id = 0
-            EXCEPT
-            SELECT {cols} FROM {table} WHERE run_id = {ph} AND batch_id = 0;
-        """
-        diff_ab = _fetchall_dicts(loader, sql_diff, sql_diff, (run_a, run_b))
-        diff_ba = _fetchall_dicts(loader, sql_diff, sql_diff, (run_b, run_a))
-        total_diffs = len(diff_ab) + len(diff_ba)
-        status = "PASS (0 row differences)" if total_diffs == 0 else f"FAIL ({total_diffs} mismatched rows)"
-        if total_diffs > 0:
-            all_ok = False
-        print(f" - {label.ljust(40)} : {status}")
-    print("=" * 106)
-    return all_ok
+def compare_two_runs(loader, run_a, run_b):
+    from db.verify_runs import compare_runs
+    return compare_runs(loader, run_a, run_b)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Decoupled Reporting Module for Multi-Pipeline Web Server Log Analytics")
     parser.add_argument("--run-id", type=str, default=None, help="Specific run_id to display")
     parser.add_argument("--pipeline", type=str, default=None, choices=["mongodb", "mapreduce", "pig", "hive"], help="Display latest run for selected pipeline")
-    parser.add_argument("--batch-id", type=int, default=0, help="Batch ID (1..k) to display, or 0 for full-run aggregation (default: 0)")
+    parser.add_argument("--batch-id", type=int, default=0, help="Batch ID (1..k) to display, or 0 for final results across all batches (default: 0)")
     parser.add_argument("--list-runs", action="store_true", help="List all recorded runs in etl_run_metadata")
     parser.add_argument("--compare", nargs=2, metavar=("RUN_ID_1", "RUN_ID_2"), help="Compare two runs in PostgreSQL for exact query output equivalence")
     parser.add_argument("--pg-dsn", type=str, default=None, help="PostgreSQL connection DSN")

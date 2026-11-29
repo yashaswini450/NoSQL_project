@@ -1,149 +1,103 @@
+"""Shared log contract. Hadoop calls this parser inside its parsing task.
+
+MongoDB implements the same contract with native aggregation expressions.
 """
-parser.py — Canonical 2-stage NASA HTTP log parser (Member 1).
-
-This file is the SINGLE SOURCE OF TRUTH for parsing rules. Every pipeline must
-implement exactly these rules:
-  * MongoDB pipeline  -> imports parse_line() directly (Python driver side)
-  * MapReduce mapper  -> imports parse_line() directly (Hadoop Streaming, Python)
-  * Pig  (Phase 2)    -> same regex ported to REGEX_EXTRACT_ALL + same rules
-  * Hive (Phase 2)    -> same regex ported to RegexSerDe / regexp_extract
-
-Raw NASA line (Common Log Format):
-  199.72.81.55 - - [01/Jul/1995:00:00:01 -0400] "GET /history/apollo/ HTTP/1.0" 200 6245
-  |-- host --| |ident/user| |----- timestamp ----| |------ request ---------| |st| |bytes|
-
-STAGE 1 (line regex): split the line into host, timestamp, request, status, bytes.
-STAGE 2 (request tokenizer): split the quoted request into method, path, protocol.
-
-A line that fails either stage is MALFORMED: counted, never silently dropped.
-"""
-
 import re
+from dataclasses import dataclass
 from datetime import datetime
+from typing import Optional
 
-# ---------------------------------------------------------------------------
-# STAGE 1: whole-line regex
-#   group 1  host        : first run of non-space chars
-#   (skip)   ident, user : always "- -" in NASA logs, but we accept any \S+
-#   group 2  timestamp   : everything inside [ ]
-#   group 3  request     : everything between the FIRST " and the LAST " that is
-#                          followed by status+bytes. Greedy (.*) so a stray quote
-#                          or extra spaces inside the URL do not break the match.
-#   group 4  status      : exactly 3 digits
-#   group 5  bytes       : digits OR "-"
-# Anchored with ^ and $ so a truncated/garbled line cannot partially match.
-# ---------------------------------------------------------------------------
-LINE_RE = re.compile(
-    r'^(\S+) \S+ \S+ \[([^\]]+)\] "(.*)" (\d{3}) (\d+|-)\s*$'
-)
+PARSER_VERSION = "nasa-log-v2"
+MAX_BYTES = 2**63 - 1
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun",
+          "jul", "aug", "sep", "oct", "nov", "dec"]
 
-# Protocol token, e.g. HTTP/1.0 or HTTP/1.1 (case-insensitive for safety)
-PROTO_RE = re.compile(r'^HTTP/\d+\.\d+$', re.IGNORECASE)
-
-# Method must be an alphabetic token (GET, HEAD, POST ...)
-METHOD_RE = re.compile(r'^[A-Za-z]+$')
-
-# NASA timestamp: 01/Jul/1995:00:00:01 -0400
-TS_FORMAT = "%d/%b/%Y:%H:%M:%S"
-
-# Month names hard-coded so parsing never depends on the machine's locale
-_MONTHS = {m: i for i, m in enumerate(
-    ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], start=1)}
+LINE_RE = re.compile(r'''
+    ^(?P<host>\S+)[ \t]+\S+[ \t]+\S+[ \t]+
+    \[(?P<timestamp>[^\]]+)\][ \t]+"(?P<request>.*)"[ \t]+
+    (?P<status>[0-9]{3})(?:[ \t]+(?P<bytes>[^ \t]+))?[ \t]*$
+''', re.VERBOSE)
+TIMESTAMP_RE = re.compile(r'''
+    ^(?P<day>[0-9]{2})/(?P<month>[A-Za-z]{3})/(?P<year>[0-9]{4}):
+    (?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})[ ]
+    (?P<offset>[+-][0-9]{4})$
+''', re.VERBOSE)
+REQUEST_RE = re.compile(
+    r'^(?P<method>[A-Za-z]+)[ \t]+(?P<resource>.+?)'
+    r'(?:[ \t]+(?P<protocol>HTTP/[0-9]+\.[0-9]+))?$', re.IGNORECASE)
 
 
-def _parse_timestamp(raw_ts):
-    """
-    '01/Jul/1995:00:00:01 -0400' -> datetime(1995, 7, 1, 0, 0, 1)
+@dataclass(frozen=True)
+class ParseOutcome:
+    record: Optional[dict]
+    reason: Optional[str] = None
 
-    TIMEZONE RULE (equivalence-critical): we keep the server's LOCAL time
-    exactly as written and IGNORE the offset. We never convert to UTC.
-    Reason: Hive/Pig/Mongo each convert time zones differently (Hive uses the
-    cluster's timezone). Converting would shift requests near midnight into a
-    different log_date/log_hour on different engines. Every NASA line is -0400
-    anyway, so local time is consistent across the whole dataset.
-    """
-    parts = raw_ts.split()
-    if len(parts) != 2:
-        return None
-    dt_part, _offset = parts
+
+def _parse_timestamp(text):
+    """Validate the offset, but derive date/hour in the recorded local time."""
+    match = TIMESTAMP_RE.fullmatch(text)
+    if match is None:
+        raise ValueError("invalid_timestamp")
+    values = match.groupdict()
+    offset = values["offset"]
+    if int(offset[1:3]) > 23 or int(offset[3:5]) > 59:
+        raise ValueError("invalid_timestamp")
     try:
-        day, mon, rest = dt_part.split("/", 2)        # '01', 'Jul', '1995:00:00:01'
-        year, hh, mm, ss = rest.split(":")
-        return datetime(int(year), _MONTHS[mon], int(day),
-                        int(hh), int(mm), int(ss))
-    except (ValueError, KeyError):
-        return None
+        month = MONTHS.index(values["month"].lower()) + 1
+        return datetime(int(values["year"]), month, int(values["day"]),
+                        int(values["hour"]), int(values["minute"]), int(values["second"]))
+    except ValueError:
+        raise ValueError("invalid_timestamp") from None
 
 
-def _tokenize_request(request):
-    """
-    STAGE 2: split the request string into (method, resource_path, protocol).
+def _parse_bytes(text):
+    if text in (None, "-"):
+        return 0
+    if re.fullmatch(r"[0-9]+", text) is None:
+        raise ValueError("invalid_bytes")
+    significant_digits = text.lstrip("0") or "0"
+    if len(significant_digits) > 19 or int(significant_digits) > MAX_BYTES:
+        raise ValueError("invalid_bytes")
+    return int(significant_digits)
 
-    Cases handled:
-      'GET /a.html HTTP/1.0'            -> ('GET', '/a.html', 'HTTP/1.0')  normal
-      'GET /a.html'                     -> ('GET', '/a.html', '')           HTTP/0.9 style (2 tokens)
-      'GET /a b.html HTTP/1.0'          -> ('GET', '/a b.html', 'HTTP/1.0') space inside URL
-      'GET /a b.html'                   -> ('GET', '/a b.html', '')         space + no protocol
-      ''  or  'GET'  or  '/a.html'      -> None  (malformed: no method+path)
-    """
-    tokens = request.split()                 # split on ANY whitespace run
-    if len(tokens) < 2:
-        return None                          # empty request or single token
-    method = tokens[0]
-    if not METHOD_RE.match(method):
-        return None                          # garbage where method should be
-    if len(tokens) >= 3 and PROTO_RE.match(tokens[-1]):
-        protocol = tokens[-1]
-        path_tokens = tokens[1:-1]
-    else:
-        protocol = ""                        # HTTP/0.9: version omitted
-        path_tokens = tokens[1:]
-    # Re-join with single spaces so the path is identical in every engine
-    resource_path = " ".join(path_tokens)
-    return method.upper(), resource_path, protocol
+
+def parse_line_with_reason(line):
+    """Return either nine fields or one malformed reason; never silently drop a line."""
+    raw = line.removesuffix("\n").removesuffix("\r")
+    if not raw.isascii() or any(ord(c) < 32 and c != "\t" for c in raw):
+        return ParseOutcome(None, "invalid_envelope")
+    envelope = LINE_RE.fullmatch(raw)
+    if envelope is None:
+        return ParseOutcome(None, "invalid_envelope")
+    try:
+        timestamp = _parse_timestamp(envelope["timestamp"])
+        request = REQUEST_RE.fullmatch(envelope["request"].strip(" \t"))
+        if request is None:
+            raise ValueError("invalid_request")
+        size = _parse_bytes(envelope["bytes"])
+    except ValueError as error:
+        return ParseOutcome(None, str(error))
+    return ParseOutcome({
+        "host": envelope["host"],
+        "timestamp": timestamp.isoformat(sep=" ", timespec="seconds"),
+        "log_date": timestamp.date().isoformat(),
+        "log_hour": timestamp.hour,
+        "http_method": request["method"].upper(),
+        "resource_path": request["resource"],
+        "protocol_version": request["protocol"],
+        "status_code": int(envelope["status"]),
+        "bytes_transferred": size,
+    })
 
 
 def parse_line(line):
-    """
-    Parse one raw log line.
-    Returns a dict with the 9 mandatory fields, or None if MALFORMED.
-    The caller (pipeline) is responsible for incrementing malformed_count on None.
-    """
-    m = LINE_RE.match(line.rstrip("\r\n"))
-    if not m:
-        return None                                       # stage 1 failed
-    host, raw_ts, request, status, raw_bytes = m.groups()
-
-    ts = _parse_timestamp(raw_ts)
-    if ts is None:
-        return None                                       # bad timestamp
-
-    req = _tokenize_request(request)
-    if req is None:
-        return None                                       # stage 2 failed
-    method, path, protocol = req
-
-    return {
-        "host": host,
-        "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),    # local time, ISO text
-        "log_date": ts.strftime("%Y-%m-%d"),
-        "log_hour": ts.hour,                              # int 0..23
-        "http_method": method,
-        "resource_path": path,
-        "protocol_version": protocol,
-        "status_code": int(status),
-        "bytes_transferred": 0 if raw_bytes == "-" else int(raw_bytes),  # '-' -> 0
-    }
+    """Compatibility entry point for callers that only need a record or None."""
+    return parse_line_with_reason(line).record
 
 
 class ParseStats:
-    """Small helper so every pipeline counts the same way."""
-
     def __init__(self):
-        self.total = 0
-        self.valid = 0
-        self.malformed = 0
+        self.total = self.valid = self.malformed = 0
 
     def record(self, parsed):
         self.total += 1
@@ -154,15 +108,3 @@ class ParseStats:
 
     def __repr__(self):
         return f"ParseStats(total={self.total}, valid={self.valid}, malformed={self.malformed})"
-
-
-if __name__ == "__main__":
-    # Quick manual check:  python parser.py < some_log_file
-    import sys
-    stats = ParseStats()
-    for raw in sys.stdin:
-        p = parse_line(raw)
-        stats.record(p)
-        if p is None:
-            print("MALFORMED:", raw.rstrip())
-    print(stats)
