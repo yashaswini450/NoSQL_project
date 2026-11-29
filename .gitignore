@@ -4,3 +4,6 @@ __pycache__/
 .DS_Store
 
 NASA_access_log_*
+.env
+.venv/
+.etl-runs/

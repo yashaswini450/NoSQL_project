@@ -8,10 +8,11 @@ import os
 from pathlib import Path
 import tempfile
 import uuid
+from unittest.mock import patch
 
 from db.postgres_loader import RelationalResultLoader
 from db.verify_runs import compare_runs, run_metadata
-from main import run
+from main import load_pipeline, run
 from parser import MAX_BYTES, parse_line_with_reason
 from pipelines.mapreduce_pipeline import MapReducePipeline
 from pipelines.mongodb_pipeline import MongoDBPipeline
@@ -70,7 +71,16 @@ def parser_equivalence():
 def execute(engine, files, batch_size):
     args = argparse.Namespace(pipeline=engine, input=[str(p) for p in files], batch_size=batch_size,
                               dsn=os.environ.get("POSTGRES_DSN"), dry_run=False)
-    return run(args)
+    adapter = load_pipeline(engine)
+    output = run(args, pipeline=adapter)
+    for action in (adapter.finalize, lambda: adapter.process_batch(adapter._next_batch_id, ["raw\n"])):
+        try:
+            action()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("A finalized adapter must reject more work")
+    return output
 
 
 def sql_integrity_checks():
@@ -99,7 +109,8 @@ def sql_integrity_checks():
 
 def main():
     parser_equivalence()
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ, {"MAPREDUCE_WORK_DIR": str(Path(folder)/"hadoop workspace")}):
         first, second = Path(folder)/"first.log", Path(folder)/"second.log"
         lines = [log(status=s) for s in (399, 400, 599, 600)] + [log(hour=1), "broken\n"]
         lines += [log(resource=f"/first{i:02d}") for i in range(20) for _ in range(3)]

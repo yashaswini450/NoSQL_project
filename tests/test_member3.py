@@ -201,7 +201,8 @@ class ReportingTests(unittest.TestCase):
             try:
                 loader.init_schema()
                 results = {
-                    "q1": [{"log_date": "1995-07-01", "status_code": 200, "request_count": 3, "total_bytes": 30}],
+                    "q1": [{"log_date": "1995-07-01", "status_code": 200, "request_count": 2, "total_bytes": 20},
+                           {"log_date": "1995-07-01", "status_code": 404, "request_count": 1, "total_bytes": 10}],
                     "q2": [{"resource_path": "/unique-resource", "request_count": 3, "total_bytes": 30, "distinct_host_count": 1}],
                     "q3": [{"log_date": "1995-07-01", "log_hour": 0, "error_request_count": 1,
                             "total_request_count": 3, "error_rate": 1/3, "distinct_error_hosts": 1}]}

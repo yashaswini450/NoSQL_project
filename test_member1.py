@@ -34,10 +34,18 @@ st2 = BatchStats(); [st2.record(b) for b in iter_batches(p, 23)]; assert st2.siz
 # main with fake pipeline
 from pipelines.base import BaseETLPipeline
 class Fake(BaseETLPipeline):
-    def __init__(s): s.seen=[]
+    def __init__(s): s.seen=[]; s.records=[]
     def process_batch(s, bid, raw):
-        ps = ParseStats(); [ps.record(parse_line(l)) for l in raw]; s.seen.append(bid); return ps.malformed
-    def finalize(s): return {"q1": [], "q2": [], "q3": []}
+        ps = ParseStats()
+        for line in raw:
+            record = parse_line(line)
+            ps.record(record)
+            if record is not None: s.records.append(record)
+        s.seen.append(bid)
+        return ps.malformed
+    def finalize(s):
+        from tests.verify_mongodb_pipeline import reference_queries
+        return reference_queries(s.records)
 fd, p2 = tempfile.mkstemp(); os.write(fd, ("\n".join(cases.values()).replace("\r\n","\r") + "\n").encode()); os.close(fd)
 args = main.build_arg_parser().parse_args(["--pipeline","mongodb","--batch-size","5","--input",p2,p,"--dry-run"])
 f = Fake(); out = main.run(args, pipeline=f)

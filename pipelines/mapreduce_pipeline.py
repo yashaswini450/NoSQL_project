@@ -5,6 +5,7 @@ lines, reads native outcomes for metadata, and returns Hadoop's final rows.
 """
 from collections import Counter
 import json
+import os
 from pathlib import Path
 from pipelines.base import BaseETLPipeline
 from pipelines.hadoop_runner import HadoopRunner, runtime_root
@@ -13,9 +14,14 @@ from pipelines.hadoop_runner import HadoopRunner, runtime_root
 class MapReducePipeline(BaseETLPipeline):
     name = "mapreduce"
 
+    def __init__(self, work_directory=None):
+        """Accept a shared deployment's work location, independent of SQL or MongoDB."""
+        configured = work_directory or os.environ.get("MAPREDUCE_WORK_DIR")
+        self.work_directory = Path(configured).expanduser().resolve() if configured else runtime_root()/"member3-runs"
+
     def setup(self, run_id):
         super().setup(run_id)
-        self.directory = runtime_root()/"member3-runs"/run_id
+        self.directory = self.work_directory/run_id
         self.directory.mkdir(parents=True, exist_ok=False)
         self.runner = HadoopRunner(self.directory)
         self.engine_versions = self.runner.versions
@@ -30,6 +36,7 @@ class MapReducePipeline(BaseETLPipeline):
                     yield json.loads(line)
 
     def process_batch(self, batch_id, raw_lines):
+        self.check_batch(batch_id, raw_lines)
         raw_file = self.directory/f"batch-{batch_id:06d}.log"
         with raw_file.open("wb") as destination:
             for line in raw_lines:
@@ -54,6 +61,7 @@ class MapReducePipeline(BaseETLPipeline):
             raise RuntimeError("Hadoop parsing output does not account for every input line")
         self.batch_metadata[batch_id] = {**counts, "malformed_reasons": dict(reasons)}
         self.parsed_batches.append(parsed)
+        self._next_batch_id += 1
         raw_file.unlink()
         return counts["malformed"]
 
@@ -73,6 +81,8 @@ class MapReducePipeline(BaseETLPipeline):
         return rows
 
     def finalize(self):
+        if self._finalized:
+            raise ValueError("This run has already been finalized")
         if not self.parsed_batches:
             raise ValueError("No input records to process")
         q1 = self._query_job("q1-daily", self.parsed_batches, "q1-map", "q1-reduce")
@@ -84,6 +94,7 @@ class MapReducePipeline(BaseETLPipeline):
                    "q3": self._results(q3, "q3")}
         results["q1"].sort(key=lambda row: (row["log_date"], row["status_code"]))
         results["q3"].sort(key=lambda row: (row["log_date"], row["log_hour"]))
+        self._finalized = True
         return results
 
     def teardown(self):

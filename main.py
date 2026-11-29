@@ -14,6 +14,7 @@ from pathlib import Path
 
 from db.postgres_loader import DEFAULT_PG_DSN, RelationalResultLoader
 from parser import PARSER_VERSION
+from pipelines.contracts import validate_results
 
 from batcher import iter_batches, BatchStats
 
@@ -31,8 +32,10 @@ def load_pipeline(name):
     module_name, class_name = PIPELINES[name].split(":")
     try:
         module = importlib.import_module(module_name)
-    except ImportError as e:
-        sys.exit(f"[error] pipeline '{name}' is not implemented yet ({e})")
+    except ModuleNotFoundError as error:
+        if error.name == module_name:
+            raise RuntimeError(f"Pipeline '{name}' has no adapter yet: {module_name}") from error
+        raise RuntimeError(f"Pipeline '{name}' needs missing dependency: {error.name}") from error
     return getattr(module, class_name)()
 
 
@@ -83,6 +86,7 @@ def run(args, pipeline=None, loader=None):
         if not stats.num_batches:
             raise ValueError("Input contains no records; no benchmark run was saved")
         results = pipeline.finalize()
+        validate_results(results, stats.total_records-malformed)
         config = {"parser_version": PARSER_VERSION, "sources": sources,
                   "result_scope": "FINAL", "result_batch_id": stats.num_batches,
                   "covers_batches": [1, stats.num_batches],

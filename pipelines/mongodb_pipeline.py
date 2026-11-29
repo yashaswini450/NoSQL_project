@@ -4,6 +4,7 @@ import os
 from pymongo import ASCENDING, MongoClient
 
 from pipelines.base import BaseETLPipeline
+from pipelines.contracts import RESULT_COLUMNS
 
 from pipelines.mongodb_parser import build_parse_stages
 
@@ -56,10 +57,9 @@ def q3_pipeline(run_id):
 
 
 # Column order required by the spec (used to build ordered row dicts)
-Q1_COLS = ["log_date", "status_code", "request_count", "total_bytes"]
-Q2_COLS = ["resource_path", "request_count", "total_bytes", "distinct_host_count"]
-Q3_COLS = ["log_date", "log_hour", "error_request_count", "total_request_count",
-           "error_rate", "distinct_error_hosts"]
+Q1_COLS = list(RESULT_COLUMNS["q1"])
+Q2_COLS = list(RESULT_COLUMNS["q2"])
+Q3_COLS = list(RESULT_COLUMNS["q3"])
 
 
 def _rows(cursor, cols):
@@ -93,6 +93,7 @@ class MongoDBPipeline(BaseETLPipeline):
 
     # -- per batch: timed --------------------------------------------------------
     def process_batch(self, batch_id, raw_lines):
+        self.check_batch(batch_id, raw_lines)
         staging = self.db[self.STAGING]
         # E: raw lines only, untouched (no Python parsing)
         staging.insert_many(
@@ -112,16 +113,23 @@ class MongoDBPipeline(BaseETLPipeline):
         bad = self.db[self.PARSED].count_documents(
             {"run_id": self.run_id, "valid": False, "batch_id": batch_id})
         self.batch_malformed[batch_id] = bad
+        self._next_batch_id += 1
         return bad
 
     # -- after last batch: timed -----------------------------------------------
     def finalize(self):
+        if self._finalized:
+            raise ValueError("This run has already been finalized")
+        if self._next_batch_id == 1:
+            raise ValueError("No input records to process")
         parsed = self.db[self.PARSED]
-        return {
+        results = {
             "q1": _rows(parsed.aggregate(q1_pipeline(self.run_id), allowDiskUse=True, collation={"locale": "simple"}), Q1_COLS),
             "q2": _rows(parsed.aggregate(q2_pipeline(self.run_id), allowDiskUse=True, collation={"locale": "simple"}), Q2_COLS),
             "q3": _rows(parsed.aggregate(q3_pipeline(self.run_id), allowDiskUse=True, collation={"locale": "simple"}), Q3_COLS),
         }
+        self._finalized = True
+        return results
 
     def teardown(self):
         if self.client is not None:

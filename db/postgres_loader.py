@@ -18,6 +18,7 @@ import json
 import datetime
 import os
 import sqlite3
+from pipelines.contracts import RESULT_COLUMNS, validate_results
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
@@ -170,6 +171,7 @@ class RelationalResultLoader:
             raise ValueError("Batch totals do not reconcile")
         if malformed_record_count != sum(b["malformed_count"] for b in batch_meta):
             raise ValueError("Malformed totals do not reconcile")
+        validate_results(results, total_records-malformed_record_count)
         self.save_run_metadata(run_id, pipeline_name,
             ", ".join(item["name"] for item in config["sources"]), batch_size, num_batches,
             total_records, total_records-malformed_record_count, malformed_record_count, 0, executed_at)
@@ -179,11 +181,7 @@ class RelationalResultLoader:
         for b in batch_meta:
             self.save_batch_metadata(run_id, pipeline_name, b["batch_id"], b["batch_size"],
                 b["batch_size"]-b["malformed_count"], b["malformed_count"], b["runtime_seconds"], executed_at)
-        columns = {
-            "q1": ("log_date", "status_code", "request_count", "total_bytes"),
-            "q2": ("resource_path", "request_count", "total_bytes", "distinct_host_count"),
-            "q3": ("log_date", "log_hour", "error_request_count", "total_request_count", "error_rate", "distinct_error_hosts")}
-        for query, fields in columns.items():
+        for query, fields in RESULT_COLUMNS.items():
             rows = [tuple(row[field] for field in fields) for row in results[query]]
             getattr(self, "save_"+query+"_results")(run_id, pipeline_name, num_batches, rows, executed_at)
 

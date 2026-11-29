@@ -1,12 +1,12 @@
 """Compare completed runs using only their stored SQL results and metadata."""
 import json
 from decimal import Decimal
+from pipelines.contracts import RESULT_COLUMNS, RESULT_KEYS, validate_results
 
-QUERIES = {
-    "q1_daily_traffic_summary": ("log_date, status_code, request_count, total_bytes", 2),
-    "q2_top_requested_resources": ("resource_path, request_count, total_bytes, distinct_host_count", 1),
-    "q3_hourly_error_analysis": ("log_date, log_hour, error_request_count, total_request_count, error_rate, distinct_error_hosts", 2),
-}
+QUERY_TABLES = {"q1": "q1_daily_traffic_summary", "q2": "q2_top_requested_resources",
+                "q3": "q3_hourly_error_analysis"}
+QUERIES = {table: (", ".join(RESULT_COLUMNS[query]), len(RESULT_KEYS[query]))
+           for query, table in QUERY_TABLES.items()}
 
 
 def run_metadata(loader, run_id):
@@ -22,11 +22,33 @@ def run_metadata(loader, run_id):
     return metadata
 
 
+def _batch_accounting(loader, run):
+    placeholder = "%s" if loader.backend == "postgresql" else "?"
+    cursor = loader.conn.cursor()
+    cursor.execute(f"SELECT batch_id, batch_size, valid_records, malformed_records FROM etl_batch_metadata "
+                   f"WHERE run_id={placeholder} ORDER BY batch_id", (run["run_id"],))
+    rows = [tuple(row) for row in cursor.fetchall()]
+    expected_count = run["total_batches"]
+    if [row[0] for row in rows] != list(range(1, expected_count+1)):
+        raise ValueError("Stored batch IDs are missing or nonsequential")
+    for index, (_, size, valid, malformed) in enumerate(rows):
+        if not 0 < size <= run["configured_batch_size"] or min(valid, malformed) < 0 or valid+malformed != size:
+            raise ValueError("Stored batch counts do not reconcile")
+        if index < len(rows)-1 and size != run["configured_batch_size"]:
+            raise ValueError("A nonfinal stored batch is partial")
+    for column, field in ((1, "total_records_processed"), (2, "valid_records_count"), (3, "malformed_record_count")):
+        if sum(row[column] for row in rows) != run[field]:
+            raise ValueError(f"Stored batch totals disagree with {field}")
+    return rows
+
+
 def compare_runs(loader, run_a, run_b):
     runs = [run_metadata(loader, run_id) for run_id in (run_a, run_b)]
     for run in runs:
         if run["status"] != "SUCCESS" or run["config"].get("result_scope") != "FINAL":
             raise ValueError("Comparison requires two completed runs with explicit final scope")
+        if run["config"].get("result_batch_id") != run["total_batches"]:
+            raise ValueError("Final result batch ID must equal K")
     for field in ("configured_batch_size", "total_batches", "total_records_processed",
                   "valid_records_count", "malformed_record_count"):
         if runs[0][field] != runs[1][field]:
@@ -34,15 +56,33 @@ def compare_runs(loader, run_a, run_b):
     for field in ("sources", "parser_version"):
         if runs[0]["config"][field] != runs[1]["config"][field]:
             raise ValueError(f"Input or parsing contract differs: {field}")
-    all_equal = True
+    if not runs[0]["config"]["sources"]:
+        raise ValueError("Comparison requires source-file provenance")
+    if _batch_accounting(loader, runs[0]) != _batch_accounting(loader, runs[1]):
+        raise ValueError("Per-batch valid/malformed counts differ across engines")
+    stored_results = []
     placeholder = "%s" if loader.backend == "postgresql" else "?"
-    for table, (columns, key_length) in QUERIES.items():
-        outputs = []
-        for run in runs:
+    for run in runs:
+        results = {}
+        for query, table in QUERY_TABLES.items():
+            columns, _ = QUERIES[table]
             cursor = loader.conn.cursor()
             cursor.execute(f"SELECT {columns} FROM {table} WHERE run_id={placeholder} AND batch_id={placeholder}",
                            (run["run_id"], run["config"]["result_batch_id"]))
-            rows = cursor.fetchall()
+            names = RESULT_COLUMNS[query]
+            results[query] = [dict(zip(names, row)) for row in cursor.fetchall()]
+        try:
+            validate_results(results, run["valid_records_count"])
+        except ValueError as error:
+            print(f"Run {run['run_id']} has invalid results: {error}")
+            return False
+        stored_results.append(results)
+    all_equal = True
+    for query, table in QUERY_TABLES.items():
+        columns, key_length = QUERIES[table]
+        outputs = []
+        for results in stored_results:
+            rows = [tuple(row[field] for field in RESULT_COLUMNS[query]) for row in results[query]]
             outputs.append({tuple(row[:key_length]): tuple(row[key_length:]) for row in rows})
         equal = outputs[0].keys() == outputs[1].keys()
         if equal:
