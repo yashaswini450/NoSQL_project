@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from urllib.parse import quote
+from pipelines.timeouts import command_timeout
 
 
 def runtime_root():
@@ -103,7 +104,12 @@ class HadoopRunner:
             (self.directory/(stem+".command.json")).write_text(json.dumps(command, indent=2)+"\n")
             print(f"Hadoop {number}: {name}; log={log}", flush=True)
             with log.open("w") as stream:
-                result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, cwd=self.directory)
+                limit = command_timeout("MAPREDUCE_JOB_TIMEOUT_SECONDS", 1800)
+                try:
+                    result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,
+                                            cwd=self.directory, timeout=limit)
+                except subprocess.TimeoutExpired as error:
+                    raise RuntimeError(f"Hadoop job timed out after {limit:g}s: {name}. See {log}") from error
         if result.returncode or not (output/"_SUCCESS").is_file() or not any(output.glob("part-*")):
             lines = log.read_text(errors="replace").splitlines()
             causes = [line for line in lines if "Caused by:" in line or "Error:" in line or "Exception:" in line]

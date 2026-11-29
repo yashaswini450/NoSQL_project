@@ -17,6 +17,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from pipelines.hadoop_runner import runtime_root
+from pipelines.timeouts import command_timeout
 
 
 class HiveRuntime:
@@ -72,11 +73,15 @@ class HiveRuntime:
         return [self.java, f"-Xmx{memory}", "-Djava.net.preferIPv4Stack=true", "-cp", self.classpath,
                 main_class, *arguments]
 
-    def beeline(self, script, log):
+    def beeline(self, script, log, timeout=None):
         command = self.command("org.apache.hive.beeline.BeeLine", "-u", self.url,
                                "--silent=true", "--showHeader=false", "--outputformat=tsv2", "--force=false", "-f", str(script))
         with Path(log).open("w", encoding="utf-8") as output:
-            result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, cwd=self.state)
+            limit = timeout if timeout is not None else command_timeout("HIVE_QUERY_TIMEOUT_SECONDS", 1800)
+            try:
+                result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, cwd=self.state, timeout=limit)
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError(f"Hive command timed out after {limit:g}s. See {log}") from error
         if result.returncode:
             details = "\n".join(Path(log).read_text(errors="replace").splitlines()[-25:])
             raise RuntimeError(f"Hive SQL failed. See {log}\n{details}")
@@ -87,7 +92,7 @@ class HiveRuntime:
         script, log = health/"check.sql", health/"check.log"
         script.write_text("SELECT 1;\nSELECT concat('HIVE_VERSION=', version());\n"
                           "SET hive.execution.engine;\nSET tez.local.mode;\n", encoding="utf-8")
-        self.beeline(script, log)
+        self.beeline(script, log, timeout=command_timeout("HIVE_HEALTH_TIMEOUT_SECONDS", 30))
         lines = log.read_text().splitlines()
         versions = [line.removeprefix("HIVE_VERSION=") for line in lines if line.startswith("HIVE_VERSION=")]
         if len(versions) != 1 or "1" not in lines:
@@ -141,11 +146,21 @@ class HiveRuntime:
                 with socket.socket() as probe:
                     ready = probe.connect_ex(("127.0.0.1", 10000)) == 0
                 if ready:
-                    self.check()
-                    return
+                    try:
+                        self.check()
+                    except RuntimeError:
+                        pass  # Thrift may listen before the metastore finishes starting.
+                    else:
+                        return
                 print(f"Waiting for HiveServer2; log={log}", flush=True)
                 time.sleep(5)
-            raise RuntimeError(f"Hive startup timed out; inspect {log}")
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            raise RuntimeError(f"Hive startup timed out; stopped the process started by this call. Inspect {log}")
 
     def stop(self):
         if self.external:
