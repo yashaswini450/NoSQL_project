@@ -18,13 +18,13 @@ from pipelines.contracts import validate_results
 
 from batcher import iter_batches, BatchStats
 
-# Registry: CLI name -> "module:ClassName". Adding Pig/Hive in Phase 2 =
+# Registry: CLI name -> "module:ClassName". Adding an engine =
 # adding one line here + one class. main.py itself doesn't change.
 PIPELINES = {
     "mongodb":   "pipelines.mongodb_pipeline:MongoDBPipeline",
     "mapreduce": "pipelines.mapreduce_pipeline:MapReducePipeline",
     "pig":       "pipelines.pig_pipeline:PigPipeline",          # Phase 2
-    "hive":      "pipelines.hive_pipeline:HivePipeline",        # Phase 2
+    "hive":      "pipelines.hive_pipeline:HivePipeline",
 }
 
 

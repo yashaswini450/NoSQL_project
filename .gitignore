@@ -7,3 +7,4 @@ NASA_access_log_*
 .env
 .venv/
 .etl-runs/
+*.class
