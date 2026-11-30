@@ -1,7 +1,17 @@
-"""Native MongoDB parsing and Q1-Q3 over all batches of one isolated run."""
+"""Native MongoDB parsing and Q1-Q3 over all batches of one isolated run (Member 2).
+
+Per batch (timed): insert the untouched raw lines into a run-specific staging
+collection, parse them with an aggregation pipeline (pipelines/mongodb_parser.py),
+$merge the outcomes into the run's parsed collection, then count valid and
+malformed documents per reason inside MongoDB. finalize() runs Q1-Q3 as
+aggregation pipelines over every batch. teardown() (after the timer) drops the
+run's own collections; set MONGO_KEEP_RUN_DATA=1 to keep them for inspection.
+"""
 import os
+import sys
 
 from pymongo import ASCENDING, MongoClient
+from pymongo.errors import PyMongoError
 
 from pipelines.base import BaseETLPipeline
 from pipelines.contracts import RESULT_COLUMNS
@@ -62,8 +72,20 @@ Q2_COLS = list(RESULT_COLUMNS["q2"])
 Q3_COLS = list(RESULT_COLUMNS["q3"])
 
 
+def batch_accounting_pipeline(batch_id):
+    """Native per-batch accounting: documents per malformed reason (None = valid)."""
+    return [
+        {"$match": {"batch_id": batch_id}},
+        {"$group": {"_id": "$reason", "n": {"$sum": 1}}},
+    ]
+
+
 def _rows(cursor, cols):
     return [{c: doc[c] for c in cols} for doc in cursor]
+
+
+def _keep_run_data():
+    return os.environ.get("MONGO_KEEP_RUN_DATA", "").strip().lower() in ("1", "true", "yes")
 
 
 class MongoDBPipeline(BaseETLPipeline):
@@ -77,18 +99,26 @@ class MongoDBPipeline(BaseETLPipeline):
         self.db_name = db_name or os.environ.get("MONGO_DB", "nasa_etl")
         self.client = None
         self.db = None
-        self.batch_malformed = {}
+        self.batch_metadata = {}
 
     # -- setup: NOT timed ------------------------------------------------------
     def setup(self, run_id):
         super().setup(run_id)
+        self.batch_metadata = {}
         self.client = MongoClient(self.uri, serverSelectionTimeoutMS=5000)
         self.client.admin.command("ping")             # fail fast if mongod is down
         self.db = self.client[self.db_name]
         self.STAGING = "nasa_staging_" + run_id
         self.PARSED = "nasa_parsed_" + run_id
-        self.engine_versions = {"mongodb": self.client.server_info()["version"]}
-        # serves the per-batch malformed count in process_batch()
+        existing = set(self.db.list_collection_names()) & {self.STAGING, self.PARSED}
+        if existing:
+            self.client.close()
+            self.client = self.db = None
+            raise RuntimeError(f"MongoDB collections for run {run_id} already exist: {sorted(existing)}")
+        status = self.client.admin.command("serverStatus")
+        self.engine_versions = {"mongodb": status["version"],
+                                "mode": f"standalone mongod ({status['storageEngine']['name']})"}
+        # serves the per-batch accounting in process_batch()
         self.db[self.PARSED].create_index([("batch_id", ASCENDING), ("valid", ASCENDING)])
 
     # -- per batch: timed --------------------------------------------------------
@@ -110,9 +140,15 @@ class MongoDBPipeline(BaseETLPipeline):
             allowDiskUse=True, collation={"locale": "simple"}))
         # staging holds exactly one batch: dropping it is O(1), delete_many is not
         staging.drop()
-        bad = self.db[self.PARSED].count_documents(
-            {"run_id": self.run_id, "valid": False, "batch_id": batch_id})
-        self.batch_malformed[batch_id] = bad
+        counts = {doc["_id"]: doc["n"] for doc in self.db[self.PARSED].aggregate(
+            batch_accounting_pipeline(batch_id))}
+        valid = counts.pop(None, 0)
+        bad = sum(counts.values())
+        if valid + bad != len(raw_lines):
+            raise RuntimeError(f"MongoDB parsed {valid + bad} documents for batch {batch_id} "
+                               f"but the batch has {len(raw_lines)} raw lines")
+        self.batch_metadata[batch_id] = {"input": len(raw_lines), "valid": valid, "malformed": bad,
+                                         "malformed_reasons": dict(sorted(counts.items()))}
         self._next_batch_id += 1
         return bad
 
@@ -132,6 +168,16 @@ class MongoDBPipeline(BaseETLPipeline):
         return results
 
     def teardown(self):
-        if self.client is not None:
+        """After the timer: drop only this run's collections, then disconnect."""
+        if self.client is None:
+            return
+        try:
+            if self.db is not None and not _keep_run_data():
+                self.db.drop_collection(self.STAGING)
+                self.db.drop_collection(self.PARSED)
+        except PyMongoError as error:  # never mask the run's own outcome or error
+            print(f"[warning] could not drop MongoDB collections of run {self.run_id}: {error}",
+                  file=sys.stderr, flush=True)
+        finally:
             self.client.close()
-            self.client = None
+            self.client = self.db = None

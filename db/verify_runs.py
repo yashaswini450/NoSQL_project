@@ -42,6 +42,60 @@ def _batch_accounting(loader, run):
     return rows
 
 
+RATE_TOLERANCE = Decimal("1e-9")
+
+
+def stored_results(loader, run):
+    """Final Q1-Q3 rows of one run, read back from SQL as dictionaries."""
+    placeholder = "%s" if loader.backend == "postgresql" else "?"
+    results = {}
+    for query, table in QUERY_TABLES.items():
+        columns, _ = QUERIES[table]
+        cursor = loader.conn.cursor()
+        cursor.execute(f"SELECT {columns} FROM {table} WHERE run_id={placeholder} AND batch_id={placeholder}",
+                       (run["run_id"], run["config"]["result_batch_id"]))
+        results[query] = [dict(zip(RESULT_COLUMNS[query], row)) for row in cursor.fetchall()]
+    return results
+
+
+def _values_match(query, index, left, right):
+    if query == "q3" and index == 2:  # error_rate, after the (log_date, log_hour) key
+        return abs(Decimal(str(left))-Decimal(str(right))) <= RATE_TOLERANCE
+    return left == right
+
+
+def diff_runs(loader, run_a, run_b, limit=5):
+    """Row-level differences between two stored runs, for reproducible failure reports.
+
+    Returns {query: {"only_in_a": [...keys], "only_in_b": [...], "different": [...]}}
+    with at most `limit` examples per list and the full counts.
+    """
+    runs = [run_metadata(loader, run_id) for run_id in (run_a, run_b)]
+    outputs = [stored_results(loader, run) for run in runs]
+    report = {}
+    for query in QUERY_TABLES:
+        key_length = len(RESULT_KEYS[query])
+        maps = []
+        for results in outputs:
+            rows = [tuple(row[field] for field in RESULT_COLUMNS[query]) for row in results[query]]
+            maps.append({tuple(map(str, row[:key_length])): row[key_length:] for row in rows})
+        only_a = sorted(maps[0].keys()-maps[1].keys())
+        only_b = sorted(maps[1].keys()-maps[0].keys())
+        value_columns = RESULT_COLUMNS[query][key_length:]
+        different = []
+        for key in sorted(maps[0].keys() & maps[1].keys()):
+            left, right = maps[0][key], maps[1][key]
+            columns = [value_columns[i] for i, (x, y) in enumerate(zip(left, right))
+                       if not _values_match(query, i, x, y)]
+            if columns:
+                different.append({"key": list(key), "columns": columns,
+                                  "a": [str(v) for v in left], "b": [str(v) for v in right]})
+        report[query] = {"only_in_a": [list(k) for k in only_a[:limit]], "only_in_a_count": len(only_a),
+                         "only_in_b": [list(k) for k in only_b[:limit]], "only_in_b_count": len(only_b),
+                         "different": different[:limit], "different_count": len(different)}
+    return report
+
+
 def compare_runs(loader, run_a, run_b):
     runs = [run_metadata(loader, run_id) for run_id in (run_a, run_b)]
     for run in runs:
