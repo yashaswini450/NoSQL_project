@@ -4,6 +4,8 @@ DAS 839 NoSQL Systems, end-semester project. One tool runs the same ETL and anal
 workload on **MongoDB, Hadoop MapReduce, Apache Pig or Apache Hive**, stores the results
 in **PostgreSQL**, and reports them with a separate SQL reporter.
 
+**Video submission:** [Google Drive folder](https://drive.google.com/drive/folders/1buHUrSMW4eWH5j_QJnGvC2sAEtSYYO8C?usp=sharing)
+
 | Member | Part |
 |---|---|
 | Shrey | Controller, batching, canonical parser, Pig backend |

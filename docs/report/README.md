@@ -1,5 +1,7 @@
 # Compact report: assembly
 
+Video submission: [Google Drive folder](https://drive.google.com/drive/folders/1buHUrSMW4eWH5j_QJnGvC2sAEtSYYO8C?usp=sharing)
+
 The final PDF must cover architecture, parsing, ETL workflow, query implementation,
 batching, result schema, design decisions, and a comparison of the four pipelines
 (correctness, runtime, difficulty, suitability). Each owner writes their section here
