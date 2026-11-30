@@ -14,9 +14,11 @@ Responsibilities:
 """
 
 import argparse
+import hashlib
 import json
 import datetime
 import os
+import re
 import sqlite3
 from pipelines.contracts import RESULT_COLUMNS, validate_results
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -42,6 +44,38 @@ SCHEMA_SQL_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "schema.sql"
 )
+MIGRATIONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrations")
+# Serialises concurrent schema upgrades (two reporters starting at once, for example).
+MIGRATION_LOCK_KEY = 839_2026
+MAX_ERROR_MESSAGE = 2000
+REPORTABLE_STATUS = "SUCCESS"
+
+
+def schema_migrations() -> List[Tuple[int, str, str]]:
+    """Ordered (version, name, path). schema.sql is the version-1 baseline.
+
+    Later changes are additive files db/migrations/NNN_name.sql. A migration that
+    has been applied must never be edited; add a new numbered file instead.
+    """
+    items = [(1, "baseline", SCHEMA_SQL_PATH)]
+    for filename in sorted(os.listdir(MIGRATIONS_DIR)):
+        if not filename.endswith(".sql"):
+            continue
+        match = re.fullmatch(r"([0-9]{3})_([a-z0-9_]+)\.sql", filename)
+        if match is None or int(match[1]) <= 1:
+            raise RuntimeError(f"Migration files must be named NNN_name.sql with NNN >= 002: {filename}")
+        items.append((int(match[1]), match[2], os.path.join(MIGRATIONS_DIR, filename)))
+    versions = [version for version, _, _ in items]
+    if len(set(versions)) != len(versions):
+        raise RuntimeError("Two migration files share a version number")
+    return items
+
+
+def _read_migration(path: str) -> Tuple[str, str]:
+    """Return (sql, checksum); line endings are normalised so Windows checkouts agree."""
+    with open(path, "r", encoding="utf-8") as source:
+        sql = source.read().replace("\r\n", "\n")
+    return sql, hashlib.sha256(sql.encode("utf-8")).hexdigest()
 
 
 class RelationalResultLoader:
@@ -74,8 +108,8 @@ class RelationalResultLoader:
         """
         cur = self.conn.cursor()
         if self.backend == "postgresql":
-            with open(SCHEMA_SQL_PATH, "r", encoding="utf-8") as f:
-                cur.execute(f.read())
+            self._apply_migrations()
+            return
         else:
             # SQLite-compatible translation of schema.sql
             cur.executescript(
@@ -143,6 +177,21 @@ class RelationalResultLoader:
                     distinct_error_hosts    INTEGER NOT NULL,
                     PRIMARY KEY (run_id, batch_id, log_date, log_hour)
                 );
+
+                CREATE TABLE IF NOT EXISTS etl_run_failures (
+                    failure_id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id                  TEXT NOT NULL,
+                    pipeline_name           TEXT NOT NULL,
+                    input_dataset           TEXT NOT NULL,
+                    configured_batch_size   INTEGER NOT NULL,
+                    batches_completed       INTEGER NOT NULL,
+                    records_read            INTEGER NOT NULL,
+                    failed_stage            TEXT NOT NULL,
+                    error_type              TEXT NOT NULL,
+                    error_message           TEXT NOT NULL,
+                    elapsed_seconds         REAL,
+                    failed_at               TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
                 """
             )
         if self.backend != "postgresql":
@@ -151,6 +200,81 @@ class RelationalResultLoader:
                 cur.execute("ALTER TABLE etl_run_metadata ADD COLUMN status TEXT DEFAULT 'LEGACY'")
             if "config" not in columns:
                 cur.execute("ALTER TABLE etl_run_metadata ADD COLUMN config TEXT DEFAULT '{}'")
+        self.conn.commit()
+
+    def _apply_migrations(self) -> List[int]:
+        """Apply pending migrations in one locked transaction; return the versions applied."""
+        cur = self.conn.cursor()
+        applied_now = []
+        try:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK_KEY,))
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version     INTEGER PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    checksum    CHAR(64) NOT NULL,
+                    applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+            cur.execute("SELECT version, checksum FROM schema_migrations")
+            recorded = dict(cur.fetchall())
+            for version, name, path in schema_migrations():
+                sql, checksum = _read_migration(path)
+                if version in recorded:
+                    if recorded[version] != checksum:
+                        raise RuntimeError(
+                            f"Migration {version:03d} ({os.path.basename(path)}) was edited after it was "
+                            "applied. Restore it and put the change in a new numbered migration.")
+                    continue
+                cur.execute(sql)
+                cur.execute("INSERT INTO schema_migrations (version, name, checksum) VALUES (%s, %s, %s)",
+                            (version, name, checksum))
+                applied_now.append(version)
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+        return applied_now
+
+    def migration_status(self) -> List[Dict[str, Any]]:
+        """Every known migration with its applied time (None when pending)."""
+        if self.backend != "postgresql":
+            raise RuntimeError("Migrations are tracked for PostgreSQL only")
+        cur = self.conn.cursor()
+        cur.execute("SELECT to_regclass('schema_migrations') IS NOT NULL")
+        recorded = {}
+        if cur.fetchone()[0]:
+            cur.execute("SELECT version, applied_at FROM schema_migrations")
+            recorded = dict(cur.fetchall())
+        self.conn.rollback()  # read-only; end the implicit transaction
+        return [{"version": version, "name": name, "file": os.path.relpath(path, os.path.dirname(MIGRATIONS_DIR)),
+                 "applied_at": recorded.get(version)} for version, name, path in schema_migrations()]
+
+    def record_failure(self, *, run_id, pipeline_name, input_dataset, batch_size, batches_completed,
+                       records_read, stage, error, elapsed_seconds=None) -> None:
+        """Log a failed execution in its own transaction (call after rolling back the run).
+
+        Failed runs never get result rows or a SUCCESS status, so reports cannot show
+        them as results; experiments still see them in etl_run_failures.
+        """
+        ph = "%s" if self.backend == "postgresql" else "?"
+        message = str(error) or repr(error)
+        if len(message) > MAX_ERROR_MESSAGE:
+            message = message[:MAX_ERROR_MESSAGE-15] + " ...[truncated]"
+        cur = self.conn.cursor()
+        cur.execute(
+            f"""
+            INSERT INTO etl_run_failures (
+                run_id, pipeline_name, input_dataset, configured_batch_size, batches_completed,
+                records_read, failed_stage, error_type, error_message, elapsed_seconds
+            ) VALUES ({", ".join([ph]*10)})
+            """,
+            (run_id, pipeline_name.lower(), input_dataset or "(none)", batch_size, batches_completed,
+             records_read, stage, type(error).__name__, message,
+             None if elapsed_seconds is None else round(float(elapsed_seconds), 4)),
+        )
         self.conn.commit()
 
     def write_run(self, *, run_id, pipeline_name, executed_at, batch_size,
@@ -186,9 +310,13 @@ class RelationalResultLoader:
             getattr(self, "save_"+query+"_results")(run_id, pipeline_name, num_batches, rows, executed_at)
 
     def save_runtime(self, run_id, runtime):
+        """Record the measured runtime; this is the only step that makes a run SUCCESS."""
         ph = "%s" if self.backend == "postgresql" else "?"
-        self.conn.cursor().execute(f"UPDATE etl_run_metadata SET runtime_seconds={ph}, status='SUCCESS' WHERE run_id={ph}",
-                                   (runtime, run_id))
+        cur = self.conn.cursor()
+        cur.execute(f"UPDATE etl_run_metadata SET runtime_seconds={ph}, status='{REPORTABLE_STATUS}' "
+                    f"WHERE run_id={ph} AND status='FINALIZING'", (runtime, run_id))
+        if cur.rowcount != 1:
+            raise RuntimeError(f"Run {run_id} is not awaiting its runtime (expected one FINALIZING run)")
 
     def save_run_metadata(
         self,
@@ -462,6 +590,7 @@ class RelationalResultLoader:
 
 
 if __name__ == "__main__":
+    # Prefer `python -m db.migrate`, which also shows migration status.
     parser = argparse.ArgumentParser(description="Initialize the PostgreSQL results schema.")
     parser.add_argument("--pg-dsn", default=None, help="PostgreSQL connection DSN")
     args = parser.parse_args()

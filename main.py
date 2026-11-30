@@ -54,6 +54,19 @@ def build_arg_parser():
     return ap
 
 
+def _record_failure(loader, error, **details):
+    """Keep failed runs visible to experiments without ever masking the original error."""
+    try:
+        loader.record_failure(error=error, **details)
+    except Exception as logging_error:  # The database itself may be the failure.
+        try:
+            loader.conn.rollback()
+        except Exception:
+            pass
+        print(f"[warning] could not record failed run {details['run_id']}: {logging_error}",
+              file=sys.stderr, flush=True)
+
+
 def run(args, pipeline=None, loader=None):
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be positive")
@@ -67,6 +80,7 @@ def run(args, pipeline=None, loader=None):
     batches = []
     sources = []
     malformed = 0
+    stage, start = "setup", None
     try:
         if loader is None and not args.dry_run:
             loader = RelationalResultLoader(pg_dsn=args.dsn)
@@ -75,6 +89,7 @@ def run(args, pipeline=None, loader=None):
         pipeline.setup(run_id)
         start = time.perf_counter()  # Immediately before reading raw input.
         for batch in iter_batches(args.input, args.batch_size, source_manifest=sources):
+            stage = f"batch {batch.batch_id}"
             batch_start = time.perf_counter()
             malformed_count = pipeline.process_batch(batch.batch_id, batch.lines)
             if type(malformed_count) is not int or not 0 <= malformed_count <= batch.size:
@@ -85,7 +100,9 @@ def run(args, pipeline=None, loader=None):
                             "malformed_count": malformed_count, "runtime_seconds": time.perf_counter()-batch_start})
         if not stats.num_batches:
             raise ValueError("Input contains no records; no benchmark run was saved")
+        stage = "finalize"
         results = pipeline.finalize()
+        stage = "validate results"
         validate_results(results, stats.total_records-malformed)
         config = {"parser_version": PARSER_VERSION, "sources": sources,
                   "result_scope": "FINAL", "result_batch_id": stats.num_batches,
@@ -93,6 +110,7 @@ def run(args, pipeline=None, loader=None):
                   "engine": getattr(pipeline, "engine_versions", {}),
                   "malformed_by_batch": getattr(pipeline, "batch_metadata", {})}
         if loader is not None:
+            stage = "sql load"
             loader.write_run(run_id=run_id, pipeline_name=args.pipeline, executed_at=executed_at,
                 batch_size=args.batch_size, num_batches=stats.num_batches,
                 total_records=stats.total_records, malformed_record_count=malformed,
@@ -100,6 +118,7 @@ def run(args, pipeline=None, loader=None):
             loader.commit()
         runtime = time.perf_counter()-start  # Final aggregate SQL commit is included.
         if loader is not None:
+            stage = "record runtime"
             loader.save_runtime(run_id, runtime)
             loader.commit()
         label = "TEST ONLY (no SQL load)" if args.dry_run else "SUCCESS"
@@ -107,9 +126,14 @@ def run(args, pipeline=None, loader=None):
               f"records={stats.total_records} malformed={malformed} "
               f"avg_batch_size={stats.average_batch_size:.6f} runtime={runtime:.4f}s", flush=True)
         return run_id, runtime, stats, malformed, results
-    except BaseException:
-        if loader is not None:
+    except BaseException as error:
+        if loader is not None and loader.conn is not None:
             loader.conn.rollback()
+            _record_failure(loader, error, run_id=run_id, pipeline_name=args.pipeline,
+                            input_dataset=", ".join(Path(p).name for p in args.input),
+                            batch_size=args.batch_size, batches_completed=stats.num_batches,
+                            records_read=stats.total_records, stage=stage,
+                            elapsed_seconds=None if start is None else time.perf_counter()-start)
         raise
     finally:
         try:
