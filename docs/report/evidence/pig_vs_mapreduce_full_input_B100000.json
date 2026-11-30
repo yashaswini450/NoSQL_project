@@ -1,0 +1,95 @@
+{
+  "equivalent": true,
+  "batch_size": 100000,
+  "inputs": [
+    "/home/shrey06/nasa-data/NASA_access_log_Jul95",
+    "/home/shrey06/nasa-data/NASA_access_log_Aug95"
+  ],
+  "backends": [
+    {
+      "pipeline": "pig",
+      "status": "SUCCESS",
+      "run_id": "128b4f052bca49bda1db4663b638ca4b",
+      "runtime_seconds": 222.5173
+    },
+    {
+      "pipeline": "mapreduce",
+      "status": "SUCCESS",
+      "run_id": "3fa087a0e83e4decbdf0d29da41be1f6",
+      "runtime_seconds": 281.8638
+    }
+  ],
+  "comparisons": [
+    {
+      "baseline": "128b4f052bca49bda1db4663b638ca4b",
+      "other": "3fa087a0e83e4decbdf0d29da41be1f6",
+      "equivalent": true,
+      "detail": [
+        "q1_daily_traffic_summary: PASS (288/288 rows)",
+        "q2_top_requested_resources: PASS (20/20 rows)",
+        "q3_hourly_error_analysis: PASS (1369/1369 rows)"
+      ]
+    }
+  ],
+  "runs": {
+    "128b4f052bca49bda1db4663b638ca4b": {
+      "pipeline": "pig",
+      "parser_version": "nasa-log-v2",
+      "engine": {
+        "pig": "Apache Pig version 0.18.0",
+        "java": "openjdk version \"1.8.0_514\"",
+        "mode": "Pig local (MapReduce LocalJobRunner)",
+        "hadoop": "Hadoop 3.3.6",
+        "parser": "nasa-log-v2"
+      },
+      "sources": [
+        {
+          "name": "NASA_access_log_Jul95",
+          "bytes": 205242368,
+          "sha256": "96551161b5bdcaacbc3c17fa108191c478fb35dfe87895c16e34a8f6552bf29a",
+          "records": 1891715
+        },
+        {
+          "name": "NASA_access_log_Aug95",
+          "bytes": 167813770,
+          "sha256": "c656a5665fcf9c8442bc9e09762de1411f1b97e7bbee65803c6738cdde4cf302",
+          "records": 1569898
+        }
+      ],
+      "batch_size": 100000,
+      "batches": 35,
+      "records": 3461613,
+      "malformed": 26,
+      "runtime_seconds": 222.5173,
+      "status": "SUCCESS"
+    },
+    "3fa087a0e83e4decbdf0d29da41be1f6": {
+      "pipeline": "mapreduce",
+      "parser_version": "nasa-log-v2",
+      "engine": {
+        "mode": "Streaming LocalJobRunner",
+        "hadoop": "Hadoop 3.3.6"
+      },
+      "sources": [
+        {
+          "name": "NASA_access_log_Jul95",
+          "bytes": 205242368,
+          "sha256": "96551161b5bdcaacbc3c17fa108191c478fb35dfe87895c16e34a8f6552bf29a",
+          "records": 1891715
+        },
+        {
+          "name": "NASA_access_log_Aug95",
+          "bytes": 167813770,
+          "sha256": "c656a5665fcf9c8442bc9e09762de1411f1b97e7bbee65803c6738cdde4cf302",
+          "records": 1569898
+        }
+      ],
+      "batch_size": 100000,
+      "batches": 35,
+      "records": 3461613,
+      "malformed": 26,
+      "runtime_seconds": 281.8638,
+      "status": "SUCCESS"
+    }
+  }
+}

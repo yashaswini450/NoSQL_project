@@ -23,7 +23,7 @@ from batcher import iter_batches, BatchStats
 PIPELINES = {
     "mongodb":   "pipelines.mongodb_pipeline:MongoDBPipeline",
     "mapreduce": "pipelines.mapreduce_pipeline:MapReducePipeline",
-    "pig":       "pipelines.pig_pipeline:PigPipeline",          # Phase 2
+    "pig":       "pipelines.pig_pipeline:PigPipeline",
     "hive":      "pipelines.hive_pipeline:HivePipeline",
 }
 

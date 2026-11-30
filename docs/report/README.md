@@ -7,9 +7,9 @@ as Markdown; Yashaswini assembles them in this order. Aim for ~10-12 pages in to
 
 | # | Section | Owner | File | Status |
 |---|---|---|---|---|
-| 1 | Architecture, controller, adapter interface | Shrey | `01_architecture.md` | to write |
-| 2 | Parsing contract and batching | Shrey | `02_parsing_batching.md` | to write |
-| 3 | Pig backend | Shrey | `03_pig.md` | to write |
+| 1 | Architecture, controller, adapter interface | Shrey | `01_architecture.md` | drafted |
+| 2 | Parsing contract and batching | Shrey | `02_parsing_batching.md` | drafted |
+| 3 | Pig backend | Shrey | `03_pig.md` | drafted, full-input run recorded |
 | 4 | MongoDB backend | Abhinav | `04_mongodb.md` | drafted |
 | 5 | MapReduce and Hive backends | Vishal | `05_mapreduce_hive.md` | to write |
 | 6 | PostgreSQL schema, loading and reporting | Yashaswini | `06_postgresql_reporting.md` | drafted |

@@ -15,6 +15,7 @@ bash scripts/mongodb_local.sh start
 python -m db.migrate --status                    # schema current
 python -m pipelines.hadoop_runner                # Hadoop OK
 python -m pipelines.hive_runtime check           # Hive OK
+python -m pipelines.pig_runtime check            # Pig OK (native smoke test)
 ```
 
 Run the full experiment beforehand (`scripts/run_experiments.py`), so the comparison

@@ -77,12 +77,15 @@ Installed by their owners' instructions in this same WSL instance:
 - MapReduce: Java + Apache Hadoop 3.3.6, `JAVA_HOME`/`HADOOP_HOME` (see `.env.example`),
   check with `python -m pipelines.hadoop_runner`.
 - Hive: `python scripts/setup_hive.py`, then `python -m pipelines.hive_runtime check`.
-- Pig: added by Member 1 (`pipelines/pig_pipeline.py`).
+- Pig: `python scripts/setup_pig.py` (Pig 0.18.0, its own Hadoop 3.3.6 and the Java 8
+  JDK shared with Hive; no sudo), then `python -m pipelines.pig_runtime check`, which
+  runs a native Pig smoke test of the LF-only loader and the parsing UDF.
 
 ## 6. Check everything
 
 ```bash
 python -m unittest discover -s tests -p 'test_*.py'   # unit + PostgreSQL + MongoDB tests
+python -m tests.integration_pig --baselines mapreduce  # native Pig + PostgreSQL vs MapReduce
 python tests/verify_mongodb_pipeline.py --input ~/nasa-data/NASA_access_log_Jul95 --batch-size 100000
 ```
 
