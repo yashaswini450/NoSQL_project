@@ -159,7 +159,10 @@ class QuerySemanticsTests(MongoTestCase):
         self.assertEqual((q3[7]["error_request_count"], q3[7]["error_rate"], q3[7]["distinct_error_hosts"]), (0, 0.0, 0))
 
     def test_partial_final_batch_and_reference_equality(self):
-        cases = contract_cases()
+        # The 2^63-1 byte line parses (checked above) but would overflow any byte total.
+        # In a file only the last line may lack "\n", so every case here gets one.
+        cases = [line if line.endswith("\n") else line + "\n"
+                 for line in contract_cases() if str(MAX_BYTES) not in line]
         texts = ["".join(cases[:9]), "".join(cases[9:])]
         for batch_size in (1, 7, len(cases), 1000):
             with self.subTest(batch_size=batch_size):
@@ -170,6 +173,12 @@ class QuerySemanticsTests(MongoTestCase):
                 self.assertEqual(stats.sizes[:-1], [batch_size] * (len(stats.sizes) - 1))
                 self.assertEqual(results, reference_queries(p.record for p in parsed if p.record))
                 validate_results(results, len(cases) - malformed)
+
+    def test_byte_total_beyond_bigint_fails_the_run_instead_of_storing_a_wrong_number(self):
+        # MongoDB's $sum turns an overflowing long total into a double; the shared
+        # contract must reject it rather than load an inexact total into BIGINT.
+        with self.assertRaisesRegex(ValueError, "total_bytes must be an integer"):
+            self.run_controller([log(size=str(MAX_BYTES)) + log(size="1")], 10)
 
     def test_all_malformed_input_gives_empty_results(self):
         pipe, stats, malformed, results = self.run_controller(["bad\nalso bad\n"], 10)
