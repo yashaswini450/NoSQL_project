@@ -1,0 +1,51 @@
+{
+  "machine": {
+    "platform": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "python": "3.14.4",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-12450H",
+    "logical_cpus": 12,
+    "memory_gib": 7.6,
+    "wsl": true,
+    "git_commit": "10a6dc3ce552831ce3111112035eef35fe83782b",
+    "git_dirty": false
+  },
+  "config": {
+    "inputs": [
+      "/home/abhinav/nasa-data/NASA_access_log_Jul95",
+      "/home/abhinav/nasa-data/NASA_access_log_Aug95"
+    ],
+    "pipelines": [
+      "mongodb",
+      "mapreduce",
+      "pig",
+      "hive"
+    ],
+    "batch_sizes": [
+      100000,
+      500000
+    ],
+    "repetitions": 3
+  },
+  "started_at": "2026-11-30T13:02:05+00:00",
+  "finished_at": "2026-11-30T15:33:31+00:00",
+  "reference_run": {
+    "run_id": "a89172b22b92488bb3fa05bcc0ff106a",
+    "pipeline": "mapreduce",
+    "batch_size": 500000,
+    "sources": [
+      {
+        "name": "NASA_access_log_Jul95",
+        "bytes": 205242368,
+        "sha256": "96551161b5bdcaacbc3c17fa108191c478fb35dfe87895c16e34a8f6552bf29a",
+        "records": 1891715
+      },
+      {
+        "name": "NASA_access_log_Aug95",
+        "bytes": 167813770,
+        "sha256": "c656a5665fcf9c8442bc9e09762de1411f1b97e7bbee65803c6738cdde4cf302",
+        "records": 1569898
+      }
+    ],
+    "parser_version": "nasa-log-v2"
+  }
+}
