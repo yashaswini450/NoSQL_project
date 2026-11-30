@@ -1,0 +1,177 @@
+{
+  "equivalent": true,
+  "batch_size": null,
+  "inputs": null,
+  "backends": [
+    {
+      "status": "SUCCESS",
+      "run_id": "df1c6a609fb9480abb82b794c0a57f86",
+      "pipeline": "mongodb"
+    },
+    {
+      "status": "SUCCESS",
+      "run_id": "dd3e94fe510141eea14a550d983e16ba",
+      "pipeline": "mapreduce"
+    },
+    {
+      "status": "SUCCESS",
+      "run_id": "c2e35acdac554384a11ce02c5f8b4b06",
+      "pipeline": "pig"
+    },
+    {
+      "status": "SUCCESS",
+      "run_id": "e9cc9018a245419295835f36e43462ca",
+      "pipeline": "hive"
+    }
+  ],
+  "comparisons": [
+    {
+      "baseline": "df1c6a609fb9480abb82b794c0a57f86",
+      "other": "dd3e94fe510141eea14a550d983e16ba",
+      "equivalent": true,
+      "detail": [
+        "q1_daily_traffic_summary: PASS (288/288 rows)",
+        "q2_top_requested_resources: PASS (20/20 rows)",
+        "q3_hourly_error_analysis: PASS (1369/1369 rows)"
+      ]
+    },
+    {
+      "baseline": "df1c6a609fb9480abb82b794c0a57f86",
+      "other": "c2e35acdac554384a11ce02c5f8b4b06",
+      "equivalent": true,
+      "detail": [
+        "q1_daily_traffic_summary: PASS (288/288 rows)",
+        "q2_top_requested_resources: PASS (20/20 rows)",
+        "q3_hourly_error_analysis: PASS (1369/1369 rows)"
+      ]
+    },
+    {
+      "baseline": "df1c6a609fb9480abb82b794c0a57f86",
+      "other": "e9cc9018a245419295835f36e43462ca",
+      "equivalent": true,
+      "detail": [
+        "q1_daily_traffic_summary: PASS (288/288 rows)",
+        "q2_top_requested_resources: PASS (20/20 rows)",
+        "q3_hourly_error_analysis: PASS (1369/1369 rows)"
+      ]
+    }
+  ],
+  "runs": {
+    "df1c6a609fb9480abb82b794c0a57f86": {
+      "pipeline": "mongodb",
+      "parser_version": "nasa-log-v2",
+      "engine": {
+        "mode": "standalone mongod (wiredTiger)",
+        "mongodb": "8.0.17"
+      },
+      "sources": [
+        {
+          "name": "NASA_access_log_Jul95",
+          "bytes": 205242368,
+          "sha256": "96551161b5bdcaacbc3c17fa108191c478fb35dfe87895c16e34a8f6552bf29a",
+          "records": 1891715
+        },
+        {
+          "name": "NASA_access_log_Aug95",
+          "bytes": 167813770,
+          "sha256": "c656a5665fcf9c8442bc9e09762de1411f1b97e7bbee65803c6738cdde4cf302",
+          "records": 1569898
+        }
+      ],
+      "batch_size": 500000,
+      "batches": 7,
+      "records": 3461613,
+      "malformed": 26,
+      "runtime_seconds": 126.8578,
+      "status": "SUCCESS"
+    },
+    "dd3e94fe510141eea14a550d983e16ba": {
+      "pipeline": "mapreduce",
+      "parser_version": "nasa-log-v2",
+      "engine": {
+        "mode": "Streaming LocalJobRunner",
+        "hadoop": "Hadoop 3.3.6"
+      },
+      "sources": [
+        {
+          "name": "NASA_access_log_Jul95",
+          "bytes": 205242368,
+          "sha256": "96551161b5bdcaacbc3c17fa108191c478fb35dfe87895c16e34a8f6552bf29a",
+          "records": 1891715
+        },
+        {
+          "name": "NASA_access_log_Aug95",
+          "bytes": 167813770,
+          "sha256": "c656a5665fcf9c8442bc9e09762de1411f1b97e7bbee65803c6738cdde4cf302",
+          "records": 1569898
+        }
+      ],
+      "batch_size": 500000,
+      "batches": 7,
+      "records": 3461613,
+      "malformed": 26,
+      "runtime_seconds": 257.4786,
+      "status": "SUCCESS"
+    },
+    "c2e35acdac554384a11ce02c5f8b4b06": {
+      "pipeline": "pig",
+      "parser_version": "nasa-log-v2",
+      "engine": {
+        "pig": "Apache Pig version 0.18.0",
+        "java": "openjdk version \"1.8.0_514\"",
+        "mode": "Pig local (MapReduce LocalJobRunner)",
+        "hadoop": "Hadoop 3.3.6",
+        "parser": "nasa-log-v2"
+      },
+      "sources": [
+        {
+          "name": "NASA_access_log_Jul95",
+          "bytes": 205242368,
+          "sha256": "96551161b5bdcaacbc3c17fa108191c478fb35dfe87895c16e34a8f6552bf29a",
+          "records": 1891715
+        },
+        {
+          "name": "NASA_access_log_Aug95",
+          "bytes": 167813770,
+          "sha256": "c656a5665fcf9c8442bc9e09762de1411f1b97e7bbee65803c6738cdde4cf302",
+          "records": 1569898
+        }
+      ],
+      "batch_size": 500000,
+      "batches": 7,
+      "records": 3461613,
+      "malformed": 26,
+      "runtime_seconds": 141.924,
+      "status": "SUCCESS"
+    },
+    "e9cc9018a245419295835f36e43462ca": {
+      "pipeline": "hive",
+      "parser_version": "nasa-log-v2",
+      "engine": {
+        "hive": "4.0.1 r3af4517eb8cfd9407ad34ed78a0b48b57dfaa264",
+        "mode": "HiveServer2 / Tez local",
+        "parser": "nasa-log-v2"
+      },
+      "sources": [
+        {
+          "name": "NASA_access_log_Jul95",
+          "bytes": 205242368,
+          "sha256": "96551161b5bdcaacbc3c17fa108191c478fb35dfe87895c16e34a8f6552bf29a",
+          "records": 1891715
+        },
+        {
+          "name": "NASA_access_log_Aug95",
+          "bytes": 167813770,
+          "sha256": "c656a5665fcf9c8442bc9e09762de1411f1b97e7bbee65803c6738cdde4cf302",
+          "records": 1569898
+        }
+      ],
+      "batch_size": 500000,
+      "batches": 7,
+      "records": 3461613,
+      "malformed": 26,
+      "runtime_seconds": 272.1763,
+      "status": "SUCCESS"
+    }
+  }
+}
