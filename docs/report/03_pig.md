@@ -112,7 +112,8 @@ reads the JSON rows and sorts them for display.
 ### Full official input (completion gate)
 
 `python verify_equivalence.py --input NASA_access_log_Jul95 NASA_access_log_Aug95
---batch-size 100000 --pipelines pig mapreduce` on one WSL2 machine
+--batch-size 100000 --pipelines pig mapreduce` on one WSL2 machine (Shrey's laptop;
+the measured comparison in section 7 uses a different single laptop)
 (evidence: `docs/report/evidence/pig_vs_mapreduce_full_input_B100000.json`):
 
 | | Pig | MapReduce |

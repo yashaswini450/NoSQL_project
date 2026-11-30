@@ -86,5 +86,6 @@ Full tables, run IDs and the method are in
 | `verify_equivalence.py`, `scripts/run_experiments.py`, `scripts/export_results.py` | correctness checks, timed experiments, result export |
 | `scripts/setup_*.py`, `scripts/mongodb_local.sh` | isolated, checksum-verified engine runtimes |
 | `tests/` | unit tests (`python -m unittest discover -s tests -p 'test_*.py'`) and native integration tests (`python -m tests.integration_*`) |
-| `docs/` | setup, demo runbook, report sections and evidence |
+| `docs/` | setup, demo runbook, report sections, evidence, measured results and sample reporter output |
+| `docs/report/NASA_ETL_Report.pdf` | the compact report (built from `docs/report/0*.md` by `scripts/build_report.py`) |
 | `mapper.py`, `reducer.py` | early Phase-1 Q1 prototype, superseded by `pipelines/mapreduce_tasks/` |

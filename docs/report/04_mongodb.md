@@ -64,13 +64,29 @@ jobs, which makes their equivalence easy to argue.
   final batches, run isolation and cleanup.
 - `tests/verify_mongodb_pipeline.py` checks every line of the official files field by
   field and reason by reason against `parser.py`, and Q1-Q3 against an independent
-  Python computation. <!-- RESULT: fill in "all N lines identical" from the run log -->
+  Python computation. On the full July+August input (3,461,613 lines, 35 batches of
+  100,000) all lines matched `parser.py` in every field and reason (26 malformed),
+  and Q1 (288 rows), Q2 (20) and Q3 (1,369) were identical to the reference.
 
 ## Observations
 
-<!-- Fill from docs/report/07 and summary.md after the measured run. -->
-- Runtime is dominated by the per-batch parse and `$merge` (one write per input
-  line); the final queries over all parsed documents take a small share.
-- Larger batches mean fewer round trips; the effect is measured in section 7.
-- Implementing a regex parser as aggregation expressions is verbose but keeps all
-  parsing in the engine and gives per-line malformed reasons for free.
+Measured on the full input (section 7, median of three runs): **118.8 s at
+B = 100,000 and 129.5 s at B = 500,000**, the fastest of the four engines at both
+sizes (29,138 and 26,739 lines per second).
+
+- MongoDB was the only engine that did not speed up with larger batches (+9%).
+  Its per-batch work (insert, parse, `$merge`) grows with the batch and does not have
+  a per-batch start-up cost to amortise. We did not profile the larger batch, so we
+  cannot say whether memory pressure on the 1.5 GB WiredTiger cache we configured
+  contributes.
+- In an earlier profile of one 100,000-line batch the parse-and-`$merge` aggregation
+  took about 16 s and the raw insert about 3 s, while deleting the batch's staging
+  documents with `delete_many` took about 9 s. Dropping the staging collection
+  instead costs almost nothing, which is why the pipeline drops it.
+- Run-to-run spread was 10.3% (B = 100,000) and 7.4% (B = 500,000) of the median, larger
+  than MapReduce's (under 2%); we did not investigate the cause.
+- Setup is one 374 MB tarball and no sudo; every run cleans up its own collections
+  after the timer, so repeated runs do not accumulate data.
+- Writing the parser as aggregation expressions is the main cost of this backend: it
+  is verbose, and an invalid date must be rejected by rebuilding it and comparing, but
+  it keeps all parsing in the engine and gives a malformed reason for every line.

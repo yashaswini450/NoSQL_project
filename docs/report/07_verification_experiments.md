@@ -26,9 +26,12 @@ was additionally checked line by line: all 3,461,613 lines give the same nine fi
 or the same malformed reason as `parser.py`. Every one of the 24 timed runs below was
 also compared with the first successful run of its batch size.
 
-The 26 malformed lines are counted in their batches and excluded from Q1-Q3. Each
-engine also reports the reason for each one; the breakdown is stored per run in
-`etl_run_metadata.config`.
+The 26 malformed lines are counted in their batches and excluded from Q1-Q3. The
+reason for each is stored per run in `etl_run_metadata.config` and shown by the
+reporter: 22 are `invalid_envelope` (the line does not have the host, timestamp,
+quoted request, status layout, for example a truncated or binary request) and 4 are
+`invalid_request` (the quoted request has no method and path).
+Sample reporter output for every engine is in `docs/report/sample_outputs/`.
 
 ## Experimental method
 

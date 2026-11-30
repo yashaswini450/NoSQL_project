@@ -1,7 +1,5 @@
 # 5. MapReduce and Hive backends (Vishal)
 
-<!-- Draft written from the code on main for Vishal to review and extend. -->
-
 `pipelines/mapreduce_pipeline.py`, `pipelines/hadoop_runner.py`, `pipelines/mapreduce_tasks/`,
 `pipelines/hive_pipeline.py`, `pipelines/hive_runtime.py`, `pipelines/hive_native/`
 
@@ -65,5 +63,25 @@ SQL results with MongoDB.
 
 ## Observations
 
-<!-- Vishal: setup effort (Hadoop/Hive/Tez/Java 8 versions), what was hard
-(e.g. LocalJobRunner shuffle paths, Hive JSON export), and runtime notes from section 7. -->
+From the measured runs (section 7, median of three):
+
+| Engine | B = 100,000 (35 batches) | B = 500,000 (7 batches) |
+|---|---:|---:|
+| MapReduce | 624.6 s | 590.1 s |
+| Hive | 361.1 s | 254.2 s |
+
+- **MapReduce** was the slowest engine at both sizes and the most consistent (spread
+  under 2% of the median). Larger batches changed it by only 6%, so its cost is not
+  dominated by the number of batches: all 35 or 7 parse jobs plus five query jobs run
+  Python mappers and reducers over the full data in Hadoop's local runner.
+- **Hive** improved by 30% with larger batches. Each batch is a separate `LOAD` and
+  `INSERT ... SELECT` through HiveServer2 and Tez, so fewer batches means fewer
+  statements; we did not instrument per-statement start-up, so this is the likely
+  reason and not a measured one. At B = 500,000 its spread was 15% of the median, the
+  largest of any cell.
+- **Setup:** both engines use Hadoop 3.3.6 (1.4 GB) and Java 8; Hive adds Hive 4.0.1
+  (684 MB) and Tez 0.10.4 (95 MB), and starts HiveServer2 with a Derby metastore
+  before a run. The installers verify every archive against Apache's published
+  checksum. Hive also needs Linux, so both run in WSL2 here.
+- **Local-mode caveat:** both ran as local single-machine jobs (Hadoop `LocalJobRunner`,
+  Tez local mode), so these timings do not show how they scale across a cluster.

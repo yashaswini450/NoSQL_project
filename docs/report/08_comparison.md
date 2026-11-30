@@ -37,9 +37,6 @@ files named in sections 4, 5 and the Pig section; the shared canonical `parser.p
 
 ## Suitability for semi-structured log analytics
 
-<!-- Team discussion: the points below are drafted from the measurements; owners
-should replace any statement they cannot defend with their own experience. -->
-
 - **MongoDB** fits when the work is a pipeline of filters and groups over documents on
   one machine: no cluster, the quickest in our runs. Writing a parser as aggregation
   expressions is verbose, but it keeps parsing in the engine and keeps per-line
